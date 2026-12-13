@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "splat-compute-worker"
+version = "0.1.0"
+description = "Portable remote GPU worker and local Google Colab bridge for Splats Lab (Splats Compute HTTP v1)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+cuda = [
+  "numpy>=1.26",
+  "pillow>=10.0",
+  "gsplat>=1.5.0",
+  "pycolmap>=4.0.0",
+  "pytorch-msssim>=1.0.0",
+]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.scripts]
+splat-compute-worker = "splat_compute_worker.cli:main_worker"
+splats-colab-bridge = "splat_compute_worker.cli:main_colab_bridge"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/splat_compute_worker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
