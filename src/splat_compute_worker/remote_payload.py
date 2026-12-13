@@ -112,7 +112,8 @@ def write_sh0_ply(path: Path, means: Any, scales: Any, quats: Any, opacities: An
 
 
 def run_reconstruct(submission: dict[str, Any]) -> None:
-    ensure_packages(["pycolmap"])
+    ensure_packages(["pycolmap-cuda12"])
+    import sqlite3
     import pycolmap
 
     cfg = submission["reconstructionConfig"]
@@ -124,18 +125,41 @@ def run_reconstruct(submission: dict[str, Any]) -> None:
     sparse_root.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
 
-    emit({"kind": "progress", "phase": "reconstructing", "subphase": "extract", "detail": "Extracting SIFT features", "current": 0, "total": 3, "gpu": query_gpu()})
+    device = pycolmap.Device.cuda if getattr(pycolmap, "has_cuda", False) and hasattr(pycolmap, "Device") else pycolmap.Device.auto
+    emit({"kind": "progress", "phase": "reconstructing", "subphase": "extract", "detail": "Extracting SIFT features on GPU", "current": 0, "total": 3, "gpu": query_gpu()})
     pycolmap.extract_features(
         str(db_path),
         str(images_dir),
         camera_mode=pycolmap.CameraMode.SINGLE if cfg.get("singleCamera", True) else pycolmap.CameraMode.AUTO,
         camera_model=str(cfg.get("cameraModel", "SIMPLE_RADIAL")),
+        device=device,
     )
-    emit({"kind": "progress", "phase": "reconstructing", "subphase": f"match:{matcher}", "detail": f"Running {matcher} matching", "current": 1, "total": 3, "gpu": query_gpu()})
+    emit({"kind": "progress", "phase": "reconstructing", "subphase": f"match:{matcher}", "detail": f"Running {matcher} GPU matching", "current": 1, "total": 3, "gpu": query_gpu()})
     if matcher == "sequential":
-        pycolmap.match_sequential(str(db_path))
+        pycolmap.match_sequential(str(db_path), device=device)
     else:
-        pycolmap.match_exhaustive(str(db_path))
+        # Two-stage exhaustive matching prevents CPU RANSAC from starving the GPU.
+        match_opts = pycolmap.FeatureMatchingOptions()
+        if hasattr(match_opts, "skip_geometric_verification"):
+            match_opts.skip_geometric_verification = True
+        pycolmap.match_exhaustive(str(db_path), matching_options=match_opts, device=device)
+        con = sqlite3.connect(str(db_path))
+        try:
+            id_to_name = dict(con.execute("SELECT image_id, name FROM images").fetchall())
+            rows = con.execute("SELECT pair_id FROM matches WHERE rows >= 30").fetchall()
+        finally:
+            con.close()
+        pairs_path = OUT_DIR / "candidate_pairs.txt"
+        with pairs_path.open("w", encoding="utf-8") as handle:
+            for (pair_id,) in rows:
+                img2 = pair_id % 2147483647
+                img1 = (pair_id - img2) // 2147483647
+                if img1 in id_to_name and img2 in id_to_name:
+                    handle.write(f"{id_to_name[img1]} {id_to_name[img2]}\n")
+        ver_opts = pycolmap.TwoViewGeometryOptions()
+        if hasattr(ver_opts, "ransac") and hasattr(ver_opts.ransac, "max_num_trials"):
+            ver_opts.ransac.max_num_trials = 2000
+        pycolmap.verify_matches(str(db_path), str(pairs_path), options=ver_opts)
 
     emit({"kind": "progress", "phase": "reconstructing", "subphase": f"map:{solver}", "detail": f"Running {solver.upper()} mapper", "current": 2, "total": 3, "gpu": query_gpu()})
     if solver == "glomap" and hasattr(pycolmap, "global_mapping"):
