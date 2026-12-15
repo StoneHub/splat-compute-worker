@@ -1905,6 +1905,7 @@ def test_difix_ref_revision_pin_and_runtime_revalidation(tmp_path: Path, monkeyp
         CLIPTokenizer=FakeCLIPTokenizer,
     )
     fake_peft = types.SimpleNamespace(LoraConfig=object)
+    fake_einops = types.SimpleNamespace(rearrange=lambda x, *a, **kw: x)
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
     monkeypatch.setitem(sys.modules, "diffusers.models", types.SimpleNamespace())
@@ -1912,6 +1913,7 @@ def test_difix_ref_revision_pin_and_runtime_revalidation(tmp_path: Path, monkeyp
     monkeypatch.setitem(sys.modules, "diffusers.models.unet_2d_blocks", types.SimpleNamespace())
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
     monkeypatch.setitem(sys.modules, "peft", fake_peft)
+    monkeypatch.setitem(sys.modules, "einops", fake_einops)
 
     enh = DifixRefEnhancer(hf_revision=DIFIX_REF_HF_REVISION)
     enh.load(device="cuda", dtype="bfloat16", low_vram=True)
@@ -2168,16 +2170,23 @@ def test_difix_pipeline_loader_invocation_and_capability_gate(monkeypatch):
     monkeypatch.setattr(fake_torch.cuda, "is_available", lambda: False)
     assert is_cuda_enhancer_installed("difix_ref") is False
 
-    # 4b. Incompatible diffusers 0.43+ lacking legacy UNet modules -> False!
+    # 4b. Incompatible diffusers lacking both legacy and modern UNet blocks modules -> False!
     monkeypatch.setattr(fake_torch.cuda, "is_available", lambda: True)
+    monkeypatch.setitem(sys.modules, "einops", types.SimpleNamespace(rearrange=lambda x, *a, **kw: x))
     monkeypatch.delitem(sys.modules, "diffusers.models.unet_2d_condition", raising=False)
     monkeypatch.delitem(sys.modules, "diffusers.models.unet_2d_blocks", raising=False)
+    monkeypatch.delitem(sys.modules, "diffusers.models.unets.unet_2d_blocks", raising=False)
     assert is_cuda_enhancer_installed("difix_ref") is False
 
-    # 5. All components + legacy diffusers UNet modules + CUDA available -> True, and register_modules checks __module__!
+    # 4c. Missing einops -> False!
     monkeypatch.setitem(sys.modules, "diffusers.models", types.SimpleNamespace())
     monkeypatch.setitem(sys.modules, "diffusers.models.unet_2d_condition", types.SimpleNamespace())
     monkeypatch.setitem(sys.modules, "diffusers.models.unet_2d_blocks", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "einops", None)
+    assert is_cuda_enhancer_installed("difix_ref") is False
+
+    # 5. All components + legacy diffusers UNet modules + einops + CUDA available -> True, and register_modules checks __module__!
+    monkeypatch.setitem(sys.modules, "einops", types.SimpleNamespace(rearrange=lambda x, *a, **kw: x))
 
     def _strict_register(self: Any, **kwargs: Any) -> None:
         for name, mod in kwargs.items():
@@ -2904,6 +2913,162 @@ def test_round3_holdout_suppression_redaction_and_camera_id_whitespace():
             files=[],
             allowed_refine_models=("mock",),
         )
+
+
+def test_difix_modern_diffusers_043_compat_shims_and_ensure_packages_purge(tmp_path: Path, monkeypatch):
+    """Regression test for live Colab L4 diffusers 0.43.0 + transformers 5.x findings."""
+    import sys
+    import types
+
+    class FakeBasePipeline:
+        @classmethod
+        def from_pretrained(cls, *a: Any, **kw: Any) -> Any:
+            return cls()
+
+    class FakeFromOriginalModelMixin:
+        pass
+
+    class FakePeftAdapterMixin:
+        def add_adapter(self, cfg: Any, adapter_name: str = "default") -> str:
+            return f"added:{adapter_name}"
+
+    class FakeGLIGENProjection:
+        pass
+
+    fake_blocks_mod = types.SimpleNamespace(get_down_block=object, get_up_block=object)
+    fake_loaders_mod = types.SimpleNamespace(
+        FromOriginalModelMixin=FakeFromOriginalModelMixin,
+        PeftAdapterMixin=FakePeftAdapterMixin,
+    )
+    fake_embeddings_mod = types.SimpleNamespace(
+        GLIGENTextBoundingboxProjection=FakeGLIGENProjection,
+    )
+    fake_torch = types.SimpleNamespace(
+        bfloat16="bf16",
+        float32="fp32",
+        cuda=types.SimpleNamespace(is_available=lambda: True),
+    )
+    class FakeVaeImageProcessor:
+        def __init__(self, vae_scale_factor: int = 8) -> None:
+            self.vae_scale_factor = vae_scale_factor
+
+    fake_diffusers = types.SimpleNamespace(
+        DiffusionPipeline=FakeBasePipeline,
+        DDPMScheduler=type("DDPMScheduler", (), {}),
+        VaeImageProcessor=FakeVaeImageProcessor,
+    )
+    fake_transformers = types.SimpleNamespace(
+        CLIPTextModel=type("CLIPTextModel", (), {}),
+        CLIPTokenizer=type("CLIPTokenizer", (), {}),
+    )
+    fake_peft = types.SimpleNamespace(LoraConfig=type("LoraConfig", (), {}))
+    fake_einops = types.SimpleNamespace(rearrange=lambda x, *a, **kw: x)
+
+    for fn_name, builder in (
+        ("refine", get_difix_pipeline_class),
+        ("remote_payload", remote_payload._get_difix_pipeline_class),
+    ):
+        # Simulate fresh diffusers 0.43+ without legacy unet_2d_blocks, FromOriginalVAEMixin, or PositionNet.
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        monkeypatch.setitem(sys.modules, "gsplat", types.SimpleNamespace(rasterization=lambda **kw: None))
+        monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+        monkeypatch.setitem(sys.modules, "diffusers.models", types.SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "diffusers.models.unets", types.SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "diffusers.models.unets.unet_2d_blocks", fake_blocks_mod)
+        monkeypatch.delitem(sys.modules, "diffusers.models.unet_2d_blocks", raising=False)
+        monkeypatch.setitem(sys.modules, "diffusers.loaders", types.SimpleNamespace(
+            FromOriginalModelMixin=FakeFromOriginalModelMixin,
+            PeftAdapterMixin=FakePeftAdapterMixin,
+        ))
+        monkeypatch.setitem(sys.modules, "diffusers.models.embeddings", types.SimpleNamespace(
+            GLIGENTextBoundingboxProjection=FakeGLIGENProjection,
+        ))
+        monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+        monkeypatch.setitem(sys.modules, "peft", fake_peft)
+        monkeypatch.setitem(sys.modules, "einops", fake_einops)
+        monkeypatch.delitem(sys.modules, "pipeline_difix", raising=False)
+        monkeypatch.delitem(sys.modules, "difix.pipeline_difix", raising=False)
+
+        cls = builder()
+        assert cls.__name__ == "DifixPipeline", fn_name
+        assert sys.modules["diffusers.models.unet_2d_blocks"] is fake_blocks_mod
+        vae_mixin = getattr(sys.modules["diffusers.loaders"], "FromOriginalVAEMixin")
+        assert issubclass(vae_mixin, FakeFromOriginalModelMixin)
+        assert issubclass(vae_mixin, FakePeftAdapterMixin)
+        assert vae_mixin().add_adapter(object(), adapter_name="vae_skip") == "added:vae_skip"
+        assert getattr(sys.modules["diffusers.models.embeddings"], "PositionNet") is FakeGLIGENProjection
+        if fn_name == "refine":
+            assert is_cuda_enhancer_installed("difix_ref") is True
+
+    # Verify ensure_packages purges stale sys.modules entries for newly installed packages.
+    monkeypatch.setattr(remote_payload, "OUT_DIR", tmp_path / "job_out")
+    monkeypatch.setattr(remote_payload, "EVENTS_PATH", tmp_path / "events.jsonl")
+    monkeypatch.setitem(sys.modules, "fake_stale_pkg", None)
+    monkeypatch.setitem(sys.modules, "fake_stale_pkg.submod", types.SimpleNamespace(old=True))
+    pip_calls: list[list[str]] = []
+    monkeypatch.setattr(remote_payload.subprocess, "check_call", lambda cmd: pip_calls.append(list(cmd)))
+    remote_payload.ensure_packages(["fake-stale-pkg"])
+    assert len(pip_calls) == 1
+    assert "fake-stale-pkg" in pip_calls[0]
+    assert "fake_stale_pkg" not in sys.modules
+    assert "fake_stale_pkg.submod" not in sys.modules
+
+
+def test_colab_bridge_retries_transient_upload_and_download_resets(tmp_path: Path):
+    """Regression test: transient Colab proxy ConnectionResetError during upload/download retries cleanly."""
+    import subprocess
+    import threading
+
+    store = JobStore(tmp_path / "retry-store")
+    ply = _make_valid_ply_bytes(4)
+    rec, _ = store.create_or_get_job(
+        {
+            "jobId": "retry-xfer-1",
+            "stage": "refine",
+            "attemptId": "a1",
+            "sourceCaptureId": "c1",
+            "refineConfig": {"mode": "repair_artifacts", "model": "difix_ref"},
+            "files": [
+                {"role": "splat", "relativePath": "p.ply", "byteCount": len(ply), "sha256": sha256_bytes(ply)},
+                {"role": "capture", "relativePath": "img.jpg", "byteCount": 4, "sha256": sha256_bytes(b"1234")},
+                {"role": "reconstruction", "relativePath": "r.tar", "byteCount": 4, "sha256": sha256_bytes(b"5678")},
+            ],
+        },
+        allowed_refine_models=("difix_ref",),
+    )
+
+    calls: list[list[str]] = []
+
+    def _flaky_cmd(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Fail the first upload and first download with ConnectionResetError, succeed on retry.
+        if cmd[1] == "upload" and sum(1 for c in calls if c[1] == "upload") == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="ConnectionResetError(54)", stderr="")
+        if cmd[1] == "download" and sum(1 for c in calls if c[1] == "download") == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="ConnectionResetError(54)", stderr="")
+        if cmd[1] == "download":
+            Path(cmd[-1]).write_bytes(b"ok")
+        return subprocess.CompletedProcess(cmd, 0, stdout="OK", stderr="")
+
+    runner = ColabBridgeRunner(
+        store,
+        config=ColabBridgeConfig(gpu="L4", poll_interval_seconds=0.01, enabled_refine_models=("difix_ref",)),
+        command_runner=_flaky_cmd,
+    )
+    src = tmp_path / "payload.py"
+    src.write_text("print(1)\n", encoding="utf-8")
+    runner._colab_transfer_retry(
+        rec.job_id, "sess-1", "upload", str(src), "/content/run_splat_job.py", attempts=3, cancel_ev=threading.Event()
+    )
+    dst = tmp_path / "downloaded.ply"
+    runner._colab_transfer_retry(
+        rec.job_id, "sess-1", "download", "/content/out.ply", str(dst), attempts=3, cancel_ev=threading.Event()
+    )
+    assert dst.read_bytes() == b"ok"
+    assert sum(1 for c in calls if c[1] == "upload") == 2
+    assert sum(1 for c in calls if c[1] == "download") == 2
+
+
 
 
 
