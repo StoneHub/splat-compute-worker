@@ -378,3 +378,78 @@ def test_cli_passes_colab_config(monkeypatch, tmp_path: Path):
     assert rc == 0
     assert captured["runner"].config.colab_config == "/opt/colab.json"
 
+
+def test_redact_secrets_handles_json_and_uppercase_tokens():
+    raw = (
+        '{"access_token": "ya29.secret", "REFRESH_TOKEN": "1//ref", '
+        '"msg": "Bearer eyJ.abc TOKEN=xyz colab-runtime-proxy-token=jwt.123"}'
+    )
+    cleaned = redact_secrets(raw)
+    for secret in ("ya29.secret", "1//ref", "eyJ.abc", "xyz", "jwt.123"):
+        assert secret not in cleaned
+    assert "TOKEN=[REDACTED]" in cleaned
+
+
+def test_colab_poll_fails_after_consecutive_nonzero_exits(tmp_path: Path):
+    store = JobStore(tmp_path / "bridge-nz-fail")
+    _make_job(store, "colab-job-nz")
+    commands: list[list[str]] = []
+
+    def bad_poll(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        commands.append(list(args))
+        if len(args) > 1 and args[1] == "exec" and "_colab_poll.py" in args[-1]:
+            return subprocess.CompletedProcess(args, 1, "", "session expired")
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    rec = _run_to_completion(
+        store,
+        "colab-job-nz",
+        bad_poll,
+        config=ColabBridgeConfig(gpu="L4", poll_interval_seconds=0.01, max_poll_timeouts=2),
+    )
+    assert rec is not None and rec.state == "failed"
+    assert any(cmd[1:3] == ["stop", "-s"] for cmd in commands)
+
+
+def test_sparse_snapshot_ply_initializes_identity_quaternion(tmp_path: Path):
+    import struct
+    from splat_compute_worker import remote_payload
+
+    try:
+        import numpy as np
+    except ImportError:
+        pytest.skip("numpy not installed in base venv")
+
+    out = tmp_path / "sparse_preview.ply"
+    pts = np.array([[1.0, 2.0, 3.0, 255.0, 128.0, 0.0]], dtype=np.float32)
+    remote_payload.write_sparse_snapshot_ply(out, pts)
+    raw = out.read_bytes()
+    body = raw.split(b"end_header\n", 1)[1]
+    vals = struct.unpack("<14f", body)
+    assert vals[10:14] == (1.0, 0.0, 0.0, 0.0)
+
+
+def test_safe_extract_tar_rejects_traversal_and_symlinks(tmp_path: Path):
+    import io
+    import tarfile
+    from splat_compute_worker import remote_payload
+
+    bad_tar = tmp_path / "evil.tar"
+    with tarfile.open(bad_tar, "w") as tar:
+        info = tarfile.TarInfo("../escape.txt")
+        data = b"pwn"
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(ValueError, match="Unsafe tar path"):
+        remote_payload._safe_extract_tar(bad_tar, tmp_path / "out")
+
+    link_tar = tmp_path / "link.tar"
+    with tarfile.open(link_tar, "w") as tar:
+        info = tarfile.TarInfo("sym")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        tar.addfile(info)
+    with pytest.raises(ValueError, match="Unsupported tar entry"):
+        remote_payload._safe_extract_tar(link_tar, tmp_path / "out2")
+
+

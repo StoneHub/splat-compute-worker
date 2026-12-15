@@ -42,17 +42,17 @@ GPU_HOURLY_RATES_ESTIMATE = {
 }
 
 _SECRET_PATTERNS = (
-    re.compile(r"colab-runtime-proxy-token=[^\s&\"']+"),
-    re.compile(r"(Authorization:\s*Bearer\s+)\S+", re.IGNORECASE),
-    re.compile(r"\b(?:access_token|token)=[^&\s\"']+"),
+    (re.compile(r"(colab-runtime-proxy-token=)[^\s&\"']+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(Bearer\s+)\S+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\b((?:access_token|refresh_token|id_token|auth_token|token)\s*=\s*)[^&\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r'("(?:access_token|refresh_token|id_token|auth_token|token)"\s*:\s*")[^"]+"', re.IGNORECASE), r'\1[REDACTED]"'),
 )
 
 
 def redact_secrets(text: str) -> str:
     """Strip proxy/auth/OAuth tokens from CLI output before it reaches events or logs."""
-    text = _SECRET_PATTERNS[0].sub("colab-runtime-proxy-token=[REDACTED]", text)
-    text = _SECRET_PATTERNS[1].sub(r"\1[REDACTED]", text)
-    text = _SECRET_PATTERNS[2].sub("[REDACTED]", text)
+    for pat, repl in _SECRET_PATTERNS:
+        text = pat.sub(repl, text)
     return text
 
 
@@ -132,7 +132,7 @@ class ColabBridgeRunner(JobRunner):
         proc = self._run_cmd(cmd, timeout)
         if check and proc.returncode != 0:
             raise RuntimeError(
-                f"Colab command failed ({proc.returncode}): {' '.join(cmd)}\n"
+                f"Colab command failed ({proc.returncode}): {redact_secrets(' '.join(cmd))}\n"
                 f"stderr: {redact_secrets(proc.stderr.strip())}\n"
                 f"stdout: {redact_secrets(proc.stdout.strip())}"
             )
@@ -206,6 +206,7 @@ class ColabBridgeRunner(JobRunner):
 
             # Poll remote events.jsonl and pull preview artifacts incrementally.
             consecutive_poll_timeouts = 0
+            consecutive_poll_failures = 0
             seen_remote_lines = 0
             pulled_artifacts: set[str] = set()
             final_state: str | None = None
@@ -251,6 +252,12 @@ class ColabBridgeRunner(JobRunner):
                     continue
                 consecutive_poll_timeouts = 0
                 if poll_proc.returncode != 0:
+                    consecutive_poll_failures += 1
+                    if consecutive_poll_failures > self.config.max_poll_timeouts:
+                        raise RuntimeError(
+                            f"Colab poll failed {consecutive_poll_failures} consecutive times: "
+                            f"{redact_secrets(poll_proc.stderr.strip())[:200]}"
+                        )
                     self.store.append_event(
                         job_id,
                         {
@@ -263,7 +270,13 @@ class ColabBridgeRunner(JobRunner):
 
                 payload = _extract_json_marker(poll_proc.stdout, "SPLAT_POLL_JSON:")
                 if not payload:
+                    consecutive_poll_failures += 1
+                    if consecutive_poll_failures > self.config.max_poll_timeouts:
+                        raise RuntimeError(
+                            f"Colab poll returned no status payload {consecutive_poll_failures} consecutive times"
+                        )
                     continue
+                consecutive_poll_failures = 0
 
                 for ev in payload.get("events", []):
                     seen_remote_lines += 1
@@ -392,7 +405,10 @@ with open(out, "wb") as dst:
 assert h.hexdigest() == {tar_sha!r}, f"Upload SHA mismatch: {{h.hexdigest()}}"
 os.makedirs("/content/job_inputs", exist_ok=True)
 with tarfile.open(out, "r") as tar:
-    tar.extractall("/content/job_inputs")
+    if hasattr(tarfile, "data_filter"):
+        tar.extractall("/content/job_inputs", filter="data")
+    else:
+        tar.extractall("/content/job_inputs")
 print("UNPACK_OK")
 """,
                 encoding="utf-8",

@@ -741,8 +741,11 @@ class LocalCUDARunner(JobRunner):
         model = pycolmap.Reconstruction(str(sparse_dir))
 
         frames = []
+        images_root = images_dir.resolve()
         for img in sorted(model.images.values(), key=lambda x: x.name):
-            img_path = images_dir / img.name
+            img_path = (images_root / img.name).resolve()
+            if img_path == images_root or images_root not in img_path.parents:
+                raise ValueError(f"COLMAP image path escapes capture root: {img.name!r}")
             if not img_path.is_file():
                 continue
             cam = model.cameras[img.camera_id]
@@ -1018,10 +1021,22 @@ def _run_two_stage_exhaustive_matching(
 
 def _locate_sparse_model(recon_dir: Path) -> Path:
     for tar_path in recon_dir.rglob("*.tar"):
-        extract_dir = recon_dir / "_extracted"
+        extract_dir = (recon_dir / "_extracted").resolve()
         extract_dir.mkdir(exist_ok=True)
         with tarfile.open(tar_path, "r:*") as tar:
-            tar.extractall(extract_dir)
+            members = tar.getmembers()
+            if len(members) > 50_000:
+                raise ValueError("Reconstruction archive exceeds maximum member count")
+            for member in members:
+                if not (member.isfile() or member.isdir()):
+                    raise ValueError(f"Unsupported tar entry type: {member.name!r}")
+                target = (extract_dir / member.name).resolve()
+                if target != extract_dir and extract_dir not in target.parents:
+                    raise ValueError(f"Unsafe tar path escapes destination: {member.name!r}")
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(extract_dir, filter="data")
+            else:
+                tar.extractall(extract_dir, members=members)
     for marker in ("cameras.bin", "cameras.txt"):
         found = next(recon_dir.rglob(marker), None)
         if found is not None:

@@ -148,7 +148,7 @@ def write_sparse_snapshot_ply(path: Path, pts: Any, max_points: int = 120_000) -
     packed[:, 3:6] = dc
     packed[:, 6] = 2.2  # opacity logit, sigmoid ~= 0.90
     packed[:, 7:10] = log_scale
-    packed[:, 10] = 1.0  # identity quaternion (w, x, y, z)
+    packed[:, 10:14] = (1.0, 0.0, 0.0, 0.0)  # identity quaternion (w, x, y, z)
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as handle:
         handle.write(_sh0_ply_header(xyz.shape[0]))
@@ -260,12 +260,42 @@ def run_reconstruct(submission: dict[str, Any]) -> None:
     })
 
 
+def _safe_extract_tar(tar_path: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    dest_root = dest.resolve()
+    with tarfile.open(tar_path, "r:*") as tar:
+        members = tar.getmembers()
+        if len(members) > 50_000:
+            raise ValueError("Reconstruction archive exceeds maximum member count")
+        for member in members:
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Unsupported tar entry type: {member.name!r}")
+            target = (dest_root / member.name).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise ValueError(f"Unsafe tar path escapes destination: {member.name!r}")
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(dest_root, filter="data")
+        else:
+            tar.extractall(dest_root, members=members)
+
+
+def _safe_image_path(root: Path, rel_name: str) -> Path | None:
+    candidate = (root / rel_name).resolve()
+    resolved_root = root.resolve()
+    if candidate == resolved_root or resolved_root not in candidate.parents:
+        raise ValueError(f"COLMAP image path escapes capture root: {rel_name!r}")
+    return candidate if candidate.is_file() else None
+
+
 def run_train(submission: dict[str, Any]) -> None:
     ensure_packages(["pycolmap", "gsplat", "pytorch-msssim", "pillow"])
     import numpy as np
     import pycolmap
     import torch
     import torch.nn.functional as F
+    if torch.cuda.is_available() and "TORCH_CUDA_ARCH_LIST" not in os.environ:
+        major, minor = torch.cuda.get_device_capability(0)
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
     from gsplat import MCMCStrategy, export_splats, rasterization
     from PIL import Image
     from pytorch_msssim import ssim
@@ -280,26 +310,31 @@ def run_train(submission: dict[str, Any]) -> None:
 
     recon_dir = INPUT_DIR / "reconstruction"
     for tar_path in recon_dir.rglob("*.tar"):
-        with tarfile.open(tar_path, "r:*") as tar:
-            tar.extractall(recon_dir / "_extracted")
+        _safe_extract_tar(tar_path, recon_dir / "_extracted")
     cam_file = next(recon_dir.rglob("cameras.bin"), None) or next(recon_dir.rglob("cameras.txt"), None)
     if cam_file is None:
         raise FileNotFoundError("Missing COLMAP sparse model in reconstruction inputs")
 
     model = pycolmap.Reconstruction(str(cam_file.parent))
     images_dir = INPUT_DIR / "capture"
+    for img in model.images.values():
+        _safe_image_path(images_dir, img.name)
 
     # gsplat needs pinhole cameras: undistort radial/opencv models into a temporary dataset.
-    if any(str(c.model).upper() != "PINHOLE" for c in model.cameras.values()) and hasattr(pycolmap, "undistort_images"):
+    def _is_pinhole(cam: Any) -> bool:
+        m = str(cam.model).upper()
+        return m.endswith("PINHOLE") and "RADIAL" not in m and "OPENCV" not in m and "FISHEYE" not in m
+
+    if any(not _is_pinhole(c) for c in model.cameras.values()) and hasattr(pycolmap, "undistort_images"):
         und_dir = OUT_DIR / "undistorted"
         try:
             pycolmap.undistort_images(str(und_dir), str(cam_file.parent), str(images_dir))
             und_cam = next(und_dir.rglob("cameras.bin"), None) or next(und_dir.rglob("cameras.txt"), None)
             und_model = pycolmap.Reconstruction(str(und_cam.parent)) if und_cam else None
-            if und_model is not None and und_model.num_reg_images() > 0:
+            und_images_dir = und_dir / "images"
+            if und_model is not None and und_model.num_reg_images() > 0 and und_images_dir.is_dir():
                 model = und_model
-                if (und_dir / "images").is_dir():
-                    images_dir = und_dir / "images"
+                images_dir = und_images_dir
                 emit({"kind": "progress", "phase": "training", "subphase": "undistort", "detail": "Undistorted cameras to pinhole"})
             else:
                 emit({"kind": "warning", "phase": "training", "detail": "Undistortion returned no images; training with original cameras"})
@@ -317,8 +352,8 @@ def run_train(submission: dict[str, Any]) -> None:
 
     frames = []
     for img in sorted(model.images.values(), key=lambda x: x.name):
-        p = images_dir / img.name
-        if not p.is_file():
+        p = _safe_image_path(images_dir, img.name)
+        if p is None:
             continue
         cam = model.cameras[img.camera_id]
         pil = Image.open(p).convert("RGB")
@@ -336,6 +371,11 @@ def run_train(submission: dict[str, Any]) -> None:
         w2c[:3, :3] = torch.from_numpy(pose.rotation.matrix()).float()
         w2c[:3, 3] = torch.from_numpy(pose.translation).float()
         frames.append({"name": img.name, "img": arr, "K": K, "w2c": w2c, "w": w, "h": h})
+
+    if not frames:
+        raise RuntimeError("No training images matched the reconstruction model")
+    if model.num_points3D() == 0:
+        raise RuntimeError("Reconstruction model contains zero 3D sparse points")
 
     centers = torch.stack([-(f["w2c"][:3, :3].T @ f["w2c"][:3, 3]) for f in frames])
     norm_scale = 1.0 / max(1e-4, float((centers - centers.mean(0)).norm(dim=1).median()))
@@ -437,6 +477,7 @@ def run_train(submission: dict[str, Any]) -> None:
                     "remotePath": str(render_path),
                     "contentType": "image/jpeg",
                     "step": step + 1,
+                    "cameraName": fr["name"],
                     "psnr": psnr_r,
                 },
             })
