@@ -11,11 +11,21 @@ from typing import Any
 PROTOCOL_VERSION = 1
 DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024  # 4 MiB
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
+MAX_PUT_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 VALID_STAGES = frozenset({"reconstruct", "train"})
 VALID_ROLES = frozenset({"capture", "reconstruction"})
-VALID_STATES = frozenset({"uploading", "queued", "running", "succeeded", "failed", "cancelled"})
-TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
+VALID_STATES = frozenset(
+    {"uploading", "queued", "running", "succeeded", "failed", "cancelled", "interrupted"}
+)
+TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True only for explicit loopback hostnames/addresses."""
+    return host.strip().lower() in LOOPBACK_HOSTS
 VALID_EVENT_KINDS = frozenset(
     {
         "started",

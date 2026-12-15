@@ -1,13 +1,14 @@
 """Local Google Colab bridge runner implementing Splats Compute HTTP v1 via Google's `colab` CLI.
 
 Compliance and reliability guarantees:
-- Never opens reverse tunnels or proxies (compliant with Google Colab FAQ restricted activities).
-- Uses only Google's official `colab` CLI (`new`, `upload`, `exec`, `download`, `stop`, `usage`).
+- Strictly loopback-only with mandatory bearer authentication (no reverse tunnels or proxies).
+- Uses only Google's official `colab` CLI (`new`, `upload`, `exec`, `download`, `stop`, `sessions`, `usage`).
 - Uploads archives in 24 MiB SHA-256 verified parts so flaky connections resume cleanly.
 - Tails remote `/content/jobs/<job_id>/events.jsonl` into local `JobStore` events so Splats Lab
   receives real-time SSE telemetry, GPU metrics, and compact preview artifacts.
-- Guarantees `colab stop -s <session>` in `finally`, on cancel, on idle timeout, and via
-  `atexit` / signal cleanup so compute units are never leaked.
+- Persists owned session names to `<data_dir>/owned_sessions.json` before `colab new`, verifies
+  `colab stop -s <session>` (retrying once and cross-checking `colab sessions`), and retains
+  unresolved sessions on disk for startup/`doctor` recovery. Never runs `colab stop --all`.
 """
 
 from __future__ import annotations
@@ -16,8 +17,11 @@ import atexit
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -26,13 +30,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .protocol import sha256_file
+from .protocol import PROTOCOL_VERSION, sha256_file, utc_now_iso
 from .runners import JobRunner
 from .store import JobRecord, JobStore
 
 CommandRunner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
 
 DEFAULT_COLAB_UPLOAD_PART_BYTES = 24 * 1024 * 1024  # 24 MiB
+DEFAULT_TOKEN_PATH = Path.home() / ".config" / "splats-colab-bridge" / "token"
+DEFAULT_STATUS_CACHE_TTL_SECONDS = 30.0
+
 GPU_HOURLY_RATES_ESTIMATE = {
     "T4": 1.32,
     "L4": 2.73,
@@ -44,9 +51,26 @@ GPU_HOURLY_RATES_ESTIMATE = {
 _SECRET_PATTERNS = (
     (re.compile(r"(colab-runtime-proxy-token=)[^\s&\"']+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(Bearer\s+)\S+", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"\b((?:access_token|refresh_token|id_token|auth_token|token)\s*=\s*)[^&\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r'("(?:access_token|refresh_token|id_token|auth_token|token)"\s*:\s*")[^"]+"', re.IGNORECASE), r'\1[REDACTED]"'),
+    (
+        re.compile(
+            r"\b((?:access_token|refresh_token|id_token|auth_token|token)\s*=\s*)[^&\s\"']+",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r'("(?:access_token|refresh_token|id_token|auth_token|token)"\s*:\s*")[^"]+"',
+            re.IGNORECASE,
+        ),
+        r'\1[REDACTED]"',
+    ),
 )
+
+_BALANCE_RE = re.compile(r"Current\s+balance:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_RATE_RE = re.compile(r"Usage\s+rate:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*h(?:r|our)?", re.IGNORECASE)
+_ACTIVE_RE = re.compile(r"Active\s+(?:assignments|sessions):\s*([0-9]+)", re.IGNORECASE)
+_VERSION_RE = re.compile(r"(?:Version:\s*)?([0-9]+\.[0-9]+(?:\.[0-9A-Za-z.-]+)?)", re.IGNORECASE)
 
 
 def redact_secrets(text: str) -> str:
@@ -56,13 +80,51 @@ def redact_secrets(text: str) -> str:
     return text
 
 
+def resolve_colab_binary(binary: str = "colab") -> str | None:
+    """Resolve the `colab` executable beside `sys.executable`, then `~/.local/bin`, then `PATH`."""
+    if not binary:
+        return None
+    if os.sep in binary or (os.altsep and os.altsep in binary):
+        candidate = Path(binary).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        return None
+
+    search_dirs: list[Path] = []
+    for d in (
+        Path(sys.executable).parent,
+        Path(sys.executable).resolve().parent,
+        Path.home() / ".local" / "bin",
+    ):
+        if d not in search_dirs:
+            search_dirs.append(d)
+
+    for directory in search_dirs:
+        candidate = directory / binary
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+
+    return shutil.which(binary)
+
+
 def default_colab_command_runner(args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+    cmd = list(args)
+    if cmd and os.sep not in cmd[0] and not (os.altsep and os.altsep in cmd[0]):
+        resolved = resolve_colab_binary(cmd[0])
+        if resolved:
+            cmd[0] = resolved
+
     env = dict(os.environ)
-    local_bin = str(Path.home() / ".local" / "bin")
-    if local_bin not in env.get("PATH", ""):
-        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+    extra_bins = [str(Path(sys.executable).parent), str(Path.home() / ".local" / "bin")]
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for bin_dir in reversed(extra_bins):
+        if bin_dir not in path_parts:
+            path_parts.insert(0, bin_dir)
+    env["PATH"] = os.pathsep.join(path_parts)
+
     return subprocess.run(
-        args,
+        cmd,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -71,15 +133,295 @@ def default_colab_command_runner(args: list[str], timeout: int = 300) -> subproc
     )
 
 
+def _check_no_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to use symlink for {label}: {path}")
+
+
+def _ensure_private_parent(parent: Path) -> None:
+    _check_no_symlink(parent, "token directory")
+    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _check_no_symlink(parent, "token directory")
+    if not parent.is_dir():
+        raise ValueError(f"Token parent path is not a directory: {parent}")
+    os.chmod(parent, 0o700)
+
+
+def _write_secret_file_atomic(token_path: Path, token: str, *, overwrite: bool) -> bool:
+    """Atomically write a `0600` regular token file without following symlinks."""
+    _ensure_private_parent(token_path.parent)
+    _check_no_symlink(token_path, "token file")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    payload = f"{token}\n".encode("utf-8")
+
+    if not overwrite:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+        try:
+            fd = os.open(str(token_path), flags, 0o600)
+        except FileExistsError:
+            return False
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+
+    tmp_path = token_path.parent / f".{token_path.name}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _check_no_symlink(token_path, "token file")
+        os.replace(tmp_path, token_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def load_or_create_token(token_path: Path = DEFAULT_TOKEN_PATH, *, rotate: bool = False) -> str:
+    """Load or atomically create/rotate a 32-byte URL-safe bearer token at `0600`."""
+    path = token_path.expanduser()
+    _check_no_symlink(path.parent, "token directory")
+    _check_no_symlink(path, "token file")
+
+    if rotate:
+        token = secrets.token_urlsafe(32)
+        _write_secret_file_atomic(path, token, overwrite=True)
+        return token
+
+    if not path.exists():
+        token = secrets.token_urlsafe(32)
+        if _write_secret_file_atomic(path, token, overwrite=False):
+            return token
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), os.O_RDONLY | nofollow)
+    except OSError as exc:
+        raise ValueError(f"Refusing to open token file {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Token path is not a regular file: {path}")
+        if (st.st_mode & 0o077) != 0:
+            os.fchmod(fd, 0o600)
+        raw = os.read(fd, 4096).decode("utf-8").strip()
+    finally:
+        os.close(fd)
+
+    if not raw:
+        raise ValueError(f"Token file is empty: {path}")
+    return raw
+
+
+def inspect_token_file(token_path: Path = DEFAULT_TOKEN_PATH) -> dict[str, Any]:
+    """Read-only permission & safety audit of the persisted token file (for `doctor`)."""
+    path = token_path.expanduser()
+    info: dict[str, Any] = {
+        "path": str(path),
+        "exists": False,
+        "ok": True,
+        "status": "ok",
+        "mode": None,
+        "detail": "",
+    }
+    if path.parent.is_symlink():
+        info.update(
+            ok=False,
+            status="fail",
+            detail=f"Token directory is a symlink ({path.parent}); remove symlink before starting.",
+        )
+        return info
+    if path.is_symlink():
+        info.update(
+            exists=True,
+            ok=False,
+            status="fail",
+            detail=f"Token file is a symlink ({path}); remove it and let the bridge generate a regular 0600 file.",
+        )
+        return info
+    if not path.exists():
+        info.update(
+            exists=False,
+            ok=True,
+            status="missing",
+            detail="Not created yet (will be created with mode 0600 on first run).",
+        )
+        return info
+
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        info.update(exists=True, ok=False, status="fail", detail=f"Cannot stat token file: {exc}")
+        return info
+
+    mode_bits = stat.S_IMODE(st.st_mode)
+    info["exists"] = True
+    info["mode"] = f"{mode_bits:04o}"
+    if not stat.S_ISREG(st.st_mode):
+        info.update(ok=False, status="fail", detail="Token path is not a regular file.")
+        return info
+    if (mode_bits & 0o077) != 0:
+        info.update(
+            ok=False,
+            status="fail",
+            detail=f"Insecure token file permissions ({mode_bits:04o}); run: chmod 600 {path}",
+        )
+        return info
+    if st.st_size == 0:
+        info.update(
+            ok=False,
+            status="fail",
+            detail=f"Token file is empty; run: splats-colab-bridge token --rotate --token-file {path}",
+        )
+        return info
+
+    info["detail"] = f"Present with mode {mode_bits:04o}."
+    return info
+
+
+def parse_colab_usage(stdout: str, stderr: str = "") -> dict[str, Any]:
+    """Parse `colab usage` output without fabricating numeric defaults."""
+    combined = f"{stdout}\n{stderr}"
+    units: float | None = None
+    burn_rate: float | None = None
+    active: int | None = None
+
+    m = _BALANCE_RE.search(combined)
+    if m:
+        units = float(m.group(1))
+    m = _RATE_RE.search(combined)
+    if m:
+        burn_rate = float(m.group(1))
+    m = _ACTIVE_RE.search(combined)
+    if m:
+        active = int(m.group(1))
+
+    return {
+        "unitsRemaining": units,
+        "burnRatePerHour": burn_rate,
+        "activeSessions": active,
+    }
+
+
+def probe_colab_status(
+    command_runner: CommandRunner = default_colab_command_runner,
+    *,
+    colab_binary: str = "colab",
+    colab_config: str | None = None,
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """Run a single non-interactive `colab usage` probe and return structured status."""
+    binary_path = resolve_colab_binary(colab_binary)
+    if binary_path is None:
+        return {
+            "binaryAvailable": False,
+            "signedIn": False,
+            "unitsRemaining": None,
+            "burnRatePerHour": None,
+            "activeSessions": None,
+        }
+
+    cmd = [colab_binary]
+    if colab_config:
+        cmd += ["--config", colab_config]
+    cmd.append("usage")
+
+    try:
+        proc = command_runner(cmd, timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return {
+            "binaryAvailable": True,
+            "signedIn": False,
+            "unitsRemaining": None,
+            "burnRatePerHour": None,
+            "activeSessions": None,
+        }
+
+    parsed = parse_colab_usage(proc.stdout or "", proc.stderr or "")
+    has_usage_data = any(
+        parsed[k] is not None for k in ("unitsRemaining", "burnRatePerHour", "activeSessions")
+    )
+    signed_in = proc.returncode == 0 and has_usage_data
+    return {
+        "binaryAvailable": True,
+        "signedIn": signed_in,
+        "unitsRemaining": parsed["unitsRemaining"] if signed_in else None,
+        "burnRatePerHour": parsed["burnRatePerHour"] if signed_in else None,
+        "activeSessions": parsed["activeSessions"] if signed_in else None,
+    }
+
+
+def probe_colab_version(
+    command_runner: CommandRunner = default_colab_command_runner,
+    *,
+    colab_binary: str = "colab",
+    colab_config: str | None = None,
+    timeout: int = 5,
+) -> str | None:
+    """Query `colab version` non-interactively."""
+    if resolve_colab_binary(colab_binary) is None:
+        return None
+    cmd = [colab_binary]
+    if colab_config:
+        cmd += ["--config", colab_config]
+    cmd.append("version")
+    try:
+        proc = command_runner(cmd, timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    match = _VERSION_RE.search(proc.stdout or "")
+    return match.group(1) if match else (proc.stdout or "").strip() or None
+
+
+def owned_sessions_path(data_dir: Path) -> Path:
+    return data_dir.resolve() / "owned_sessions.json"
+
+
+def load_owned_sessions(data_dir: Path) -> dict[str, dict[str, Any]]:
+    path = owned_sessions_path(data_dir)
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        sessions = raw.get("sessions", {}) if isinstance(raw, dict) else {}
+        if isinstance(sessions, dict):
+            return {str(k): dict(v) for k, v in sessions.items() if isinstance(v, dict)}
+    except Exception:
+        return {}
+    return {}
+
+
+def _save_owned_sessions(data_dir: Path, sessions: dict[str, dict[str, Any]]) -> None:
+    path = owned_sessions_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(json.dumps({"sessions": sessions}, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(path)
+
+
 @dataclass
 class ColabBridgeConfig:
     gpu: str = "L4"
     colab_binary: str = "colab"
     poll_interval_seconds: float = 4.0
     upload_part_bytes: int = DEFAULT_COLAB_UPLOAD_PART_BYTES
-    keep_session_idle_seconds: float = 0.0  # 0 = always stop immediately after job finishes
     colab_config: str | None = None  # optional path passed to `colab --config <path>`
     max_poll_timeouts: int = 6  # consecutive `colab exec` poll timeouts tolerated before failing
+    status_cache_ttl_seconds: float = DEFAULT_STATUS_CACHE_TTL_SECONDS
 
 
 class ColabBridgeRunner(JobRunner):
@@ -98,31 +440,118 @@ class ColabBridgeRunner(JobRunner):
         self._run_cmd = command_runner
         self._active_sessions: dict[str, str] = {}
         self._session_lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._cached_status: dict[str, Any] | None = None
+        self._cached_status_at: float = 0.0
         atexit.register(self.stop_all_sessions)
 
+    def _protected_job_ids(self) -> set[str]:
+        protected: set[str] = set()
+        with self._session_lock:
+            protected.update(self._active_sessions.keys())
+            for entry in load_owned_sessions(self.store.data_dir).values():
+                jid = entry.get("jobId")
+                if isinstance(jid, str) and jid:
+                    protected.add(jid)
+        return protected
+
     def health_metadata(self) -> dict[str, Any]:
-        return {
+        available = resolve_colab_binary(self.config.colab_binary) is not None
+        meta: dict[str, Any] = {
+            "ok": available,
             "provider": self.provider_name,
             "gpu": {
                 "deviceName": f"Google Colab {self.config.gpu}",
-                "vramTotalBytes": (24 if self.config.gpu == "L4" else 16) * 1024**3,
-                "driverVersion": "colab-managed",
+                "vramTotalBytes": None,
+                "driverVersion": None,
             },
             "capabilities": {
-                "reconstruct": True,
-                "glomap": True,
-                "train": True,
-                "previewSplat": True,
-                "previewRenders": True,
+                "reconstruct": available,
+                "glomap": available,
+                "train": available,
+                "previewSplat": available,
+                "previewRenders": available,
                 "resumableUpload": True,
                 "rangeDownload": True,
                 "sseEvents": True,
             },
         }
+        if not available:
+            meta["reason"] = (
+                f"Colab CLI binary '{self.config.colab_binary}' not found. "
+                "Install with: uv tool install --python 3.13 'splat-compute-worker[colab]'"
+            )
+        return meta
 
-    def _session_name(self, job_id: str) -> str:
-        cleaned = "".join(ch for ch in job_id.lower() if ch.isalnum())[:12]
-        return f"splat-{cleaned}"
+    def status_metadata(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._status_lock:
+            if (
+                not force_refresh
+                and self._cached_status is not None
+                and (now - self._cached_status_at) < self.config.status_cache_ttl_seconds
+            ):
+                colab_info = dict(self._cached_status)
+            else:
+                colab_info = probe_colab_status(
+                    self._run_cmd,
+                    colab_binary=self.config.colab_binary,
+                    colab_config=self.config.colab_config,
+                )
+                self._cached_status = dict(colab_info)
+                self._cached_status_at = time.monotonic()
+
+        return {
+            "ok": bool(colab_info["binaryAvailable"] and colab_info["signedIn"]),
+            "authValid": True,
+            "protocolVersion": PROTOCOL_VERSION,
+            "provider": self.provider_name,
+            "colab": colab_info,
+        }
+
+    def _session_name(self, _job_id: str) -> str:
+        return f"splat-{secrets.token_hex(6)}"
+
+    def _record_owned_session(self, session: str, job_id: str) -> None:
+        with self._session_lock:
+            sessions = load_owned_sessions(self.store.data_dir)
+            sessions[session] = {
+                "session": session,
+                "jobId": job_id,
+                "gpu": self.config.gpu,
+                "createdAt": utc_now_iso(),
+                "state": "owned",
+                "lastStopError": None,
+            }
+            _save_owned_sessions(self.store.data_dir, sessions)
+            self._active_sessions[job_id] = session
+
+    def _remove_owned_session(self, session: str) -> None:
+        with self._session_lock:
+            sessions = load_owned_sessions(self.store.data_dir)
+            if session in sessions:
+                sessions.pop(session, None)
+                _save_owned_sessions(self.store.data_dir, sessions)
+            for jid, sess in list(self._active_sessions.items()):
+                if sess == session:
+                    self._active_sessions.pop(jid, None)
+
+    def _mark_session_unresolved(self, session: str, error: str) -> None:
+        with self._session_lock:
+            sessions = load_owned_sessions(self.store.data_dir)
+            entry = sessions.get(session) or {
+                "session": session,
+                "gpu": self.config.gpu,
+                "createdAt": utc_now_iso(),
+            }
+            entry["state"] = "unresolved"
+            entry["updatedAt"] = utc_now_iso()
+            entry["lastStopError"] = redact_secrets(error)[:400]
+            sessions[session] = entry
+            _save_owned_sessions(self.store.data_dir, sessions)
+            for jid, sess in list(self._active_sessions.items()):
+                if sess == session:
+                    self._active_sessions.pop(jid, None)
 
     def _colab(self, *args: str, timeout: int = 300, check: bool = True) -> subprocess.CompletedProcess[str]:
         cmd = [self.config.colab_binary]
@@ -138,21 +567,57 @@ class ColabBridgeRunner(JobRunner):
             )
         return proc
 
-    def stop_session(self, session: str) -> None:
-        """Best-effort guaranteed `colab stop -s <session>`."""
+    def _session_absent_on_server(self, session: str) -> bool:
+        """Confirm via `colab sessions` that `session` is no longer present."""
         try:
-            self._colab("stop", "-s", session, timeout=60, check=False)
-        finally:
-            with self._session_lock:
-                for jid, sess in list(self._active_sessions.items()):
-                    if sess == session:
-                        self._active_sessions.pop(jid, None)
+            proc = self._colab("sessions", timeout=30, check=False)
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+        if proc.returncode != 0:
+            return False
+        out = proc.stdout or ""
+        pattern = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(session)}(?![A-Za-z0-9_-])")
+        return pattern.search(out) is None
+
+    def stop_session(self, session: str) -> bool:
+        """Stop an owned session (`colab stop -s <session>`), retrying once and confirming removal."""
+        last_err = ""
+        for _attempt in range(2):
+            try:
+                proc = self._colab("stop", "-s", session, timeout=60, check=False)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                last_err = str(exc)
+                continue
+            if proc.returncode == 0:
+                self._remove_owned_session(session)
+                return True
+            last_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+
+        if self._session_absent_on_server(session):
+            self._remove_owned_session(session)
+            return True
+
+        self._mark_session_unresolved(session, last_err or "colab stop failed")
+        return False
 
     def stop_all_sessions(self) -> None:
         with self._session_lock:
             sessions = list(set(self._active_sessions.values()))
         for session in sessions:
             self.stop_session(session)
+
+    def reconcile_owned_sessions(self) -> list[str]:
+        """Attempt to stop any leftover owned sessions persisted on disk. Never stops unrelated sessions."""
+        with self._session_lock:
+            active = set(self._active_sessions.values())
+            persisted = list(load_owned_sessions(self.store.data_dir).keys())
+        unresolved: list[str] = []
+        for session in persisted:
+            if session in active:
+                continue
+            if not self.stop_session(session):
+                unresolved.append(session)
+        return unresolved
 
     def on_cancel_requested(self, job_id: str) -> None:
         with self._session_lock:
@@ -170,8 +635,8 @@ class ColabBridgeRunner(JobRunner):
         rate = GPU_HOURLY_RATES_ESTIMATE.get(self.config.gpu, 2.73)
         t0 = time.monotonic()
 
-        with self._session_lock:
-            self._active_sessions[job_id] = session
+        # Persist ownership BEFORE calling `colab new` so crashes mid-provision remain recoverable.
+        self._record_owned_session(session, job_id)
 
         try:
             self.store.append_event(
@@ -309,17 +774,37 @@ class ColabBridgeRunner(JobRunner):
                                 "artifacts": arts,
                             }
                             ev["result"] = res
-                            self.store.mark_state(job_id, "succeeded", message=res["message"], result=res)
+                            self.store.finish_job(
+                                job_id,
+                                "succeeded",
+                                message=res["message"],
+                                result=res,
+                                event_payload=ev,
+                            )
                         elif kind == "failed":
                             msg = ev.get("detail") or "Colab job failed"
                             res = {"status": "failed", "message": msg, "artifacts": []}
-                            self.store.mark_state(job_id, "failed", message=msg, result=res)
+                            ev["result"] = res
+                            self.store.finish_job(
+                                job_id,
+                                "failed",
+                                message=msg,
+                                result=res,
+                                event_payload=ev,
+                            )
                         else:
                             msg = ev.get("detail") or "Colab job cancelled"
                             res = {"status": "cancelled", "message": msg, "artifacts": []}
-                            self.store.mark_state(job_id, "cancelled", message=msg, result=res)
-
-                    self.store.append_event(job_id, ev)
+                            ev["result"] = res
+                            self.store.finish_job(
+                                job_id,
+                                "cancelled",
+                                message=msg,
+                                result=res,
+                                event_payload=ev,
+                            )
+                    else:
+                        self.store.append_event(job_id, ev)
 
                 if final_state is not None or payload.get("finished"):
                     if final_state is None:
@@ -329,7 +814,7 @@ class ColabBridgeRunner(JobRunner):
             if cancel_ev.is_set() and final_state is None:
                 self._emit_cancelled(job_id, "Colab job cancelled and VM stopped")
         finally:
-            # Always stop the Colab VM so compute units are never leaked.
+            # Always stop the owned Colab VM and retain ownership if stop fails.
             self.stop_session(session)
 
     def _upload_job_payload(self, rec: JobRecord, session: str, cancel_ev: threading.Event) -> None:

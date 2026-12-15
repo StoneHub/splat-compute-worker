@@ -11,13 +11,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
 
+RUN useradd --uid 10001 --create-home --shell /bin/bash worker && \
+    mkdir -p /app /workspace/splats-worker && \
+    chown -R worker:worker /app /workspace/splats-worker
+
 WORKDIR /app
-COPY pyproject.toml README.md ./
-COPY src ./src
+COPY --chown=worker:worker pyproject.toml README.md LICENSE ./
+COPY --chown=worker:worker src ./src
 
 RUN pip install --upgrade pip && \
     pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124 && \
-    pip install -e ".[cuda]"
+    pip install --no-cache-dir -e ".[cuda]"
+
+USER worker
 
 EXPOSE 8765
 VOLUME ["/workspace/splats-worker"]

@@ -18,7 +18,7 @@ from .preview import (
     write_sh0_preview_ply,
     write_sparse_points_as_splat_ply,
 )
-from .protocol import utc_now_iso
+from .protocol import PROTOCOL_VERSION, TERMINAL_STATES, utc_now_iso
 from .store import JobRecord, JobStore
 
 
@@ -90,14 +90,28 @@ class JobRunner(ABC):
 
     provider_name: str = "generic"
 
-    def __init__(self, store: JobStore) -> None:
+    def __init__(self, store: JobStore, *, max_concurrent_jobs: int = 1) -> None:
         self.store = store
         self._cancel_events: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
+        self._concurrency_sem = threading.Semaphore(max(1, int(max_concurrent_jobs)))
+        self.log_event: Any = None
+
+    def _log_job_event(self, event: str, job_id: str, **extra: Any) -> None:
+        cb = self.log_event
+        if callable(cb):
+            try:
+                cb({"event": event, "jobId": job_id, **extra})
+            except Exception:
+                pass
+
+    def _protected_job_ids(self) -> set[str]:
+        return set()
 
     def health_metadata(self) -> dict[str, Any]:
         return {
+            "ok": True,
             "provider": self.provider_name,
             "gpu": query_nvidia_gpu(),
             "capabilities": {
@@ -112,8 +126,19 @@ class JobRunner(ABC):
             },
         }
 
+    def status_metadata(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "authValid": True,
+            "protocolVersion": PROTOCOL_VERSION,
+            "provider": self.provider_name,
+        }
+
     def start(self, job_id: str) -> None:
         with self._lock:
+            rec = self.store.get_job(job_id)
+            if rec is None or rec.state in TERMINAL_STATES:
+                return
             existing = self._threads.get(job_id)
             if existing is not None and existing.is_alive():
                 return
@@ -127,6 +152,7 @@ class JobRunner(ABC):
             )
             self._threads[job_id] = thread
             self.store.mark_state(job_id, "queued", message="Queued for execution")
+            self._log_job_event("job_queued", job_id, stage=rec.submission["stage"])
             thread.start()
 
     def cancel(self, job_id: str) -> None:
@@ -147,11 +173,22 @@ class JobRunner(ABC):
             self.cancel(jid)
 
     def _run_wrapper(self, job_id: str, cancel_ev: threading.Event) -> None:
-        rec = self.store.get_job(job_id)
-        if rec is None:
-            return
+        acquired = False
         try:
+            rec = self.store.get_job(job_id)
+            if rec is None:
+                return
+
+            while not cancel_ev.is_set():
+                if self._concurrency_sem.acquire(timeout=0.1):
+                    acquired = True
+                    break
+            if cancel_ev.is_set():
+                self._emit_cancelled(job_id, "Job cancelled while queued")
+                return
+
             self.store.mark_state(job_id, "running", message="Starting remote job")
+            self._log_job_event("job_started", job_id, stage=rec.submission["stage"])
             self.store.append_event(
                 job_id,
                 {
@@ -167,31 +204,44 @@ class JobRunner(ABC):
             if cancel_ev.is_set():
                 self._emit_cancelled(job_id, "Job cancelled")
             else:
-                self.store.mark_state(
+                msg = str(exc)
+                self.store.finish_job(
                     job_id,
                     "failed",
-                    message=str(exc),
-                    result={"status": "failed", "message": str(exc), "artifacts": []},
-                )
-                self.store.append_event(
-                    job_id,
-                    {
+                    message=msg,
+                    result={"status": "failed", "message": msg, "artifacts": []},
+                    event_payload={
                         "kind": "failed",
                         "phase": "failed",
-                        "detail": str(exc),
+                        "detail": msg,
                     },
                 )
+        finally:
+            if acquired:
+                self._concurrency_sem.release()
+            with self._lock:
+                self._threads.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
+            rec_final = self.store.get_job(job_id)
+            if rec_final is not None:
+                self._log_job_event(
+                    "job_finished",
+                    job_id,
+                    stage=rec_final.submission["stage"],
+                    state=rec_final.state,
+                )
+            try:
+                self.store.garbage_collect(protected_job_ids=self._protected_job_ids())
+            except Exception:
+                pass
 
     def _emit_cancelled(self, job_id: str, message: str) -> None:
-        self.store.mark_state(
+        self.store.finish_job(
             job_id,
             "cancelled",
             message=message,
             result={"status": "cancelled", "message": message, "artifacts": []},
-        )
-        self.store.append_event(
-            job_id,
-            {
+            event_payload={
                 "kind": "cancelled",
                 "phase": "cancelled",
                 "detail": message,
@@ -346,10 +396,12 @@ class MockRunner(JobRunner):
             "message": f"{solver.upper()} registered {total_images}/{total_images} images",
             "artifacts": [sparse_art, bundle_art],
         }
-        self.store.mark_state(job_id, "succeeded", message=result["message"], result=result)
-        self.store.append_event(
+        self.store.finish_job(
             job_id,
-            {
+            "succeeded",
+            message=result["message"],
+            result=result,
+            event_payload={
                 "kind": "finished",
                 "phase": "completed",
                 "detail": result["message"],
@@ -524,10 +576,12 @@ class MockRunner(JobRunner):
             "message": f"Trained {total_steps} steps ({final_art['byteCount']} bytes)",
             "artifacts": exported,
         }
-        self.store.mark_state(job_id, "succeeded", message=result["message"], result=result)
-        self.store.append_event(
+        self.store.finish_job(
             job_id,
-            {
+            "succeeded",
+            message=result["message"],
+            result=result,
+            event_payload={
                 "kind": "finished",
                 "phase": "completed",
                 "detail": result["message"],
@@ -709,10 +763,12 @@ class LocalCUDARunner(JobRunner):
             f"({best_rec.num_points3D()} points) in {elapsed}s"
         )
         result = {"status": "succeeded", "message": msg, "artifacts": [sparse_art, bundle_art]}
-        self.store.mark_state(job_id, "succeeded", message=msg, result=result)
-        self.store.append_event(
+        self.store.finish_job(
             job_id,
-            {"kind": "finished", "phase": "completed", "detail": msg, "result": result},
+            "succeeded",
+            message=msg,
+            result=result,
+            event_payload={"kind": "finished", "phase": "completed", "detail": msg, "result": result},
         )
 
     def _run_train(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
@@ -952,10 +1008,12 @@ class LocalCUDARunner(JobRunner):
         )
         msg = f"Trained {iters} steps ({int(params['means'].shape[0])} splats)"
         result = {"status": "succeeded", "message": msg, "artifacts": exported}
-        self.store.mark_state(job_id, "succeeded", message=msg, result=result)
-        self.store.append_event(
+        self.store.finish_job(
             job_id,
-            {"kind": "finished", "phase": "completed", "detail": msg, "result": result},
+            "succeeded",
+            message=msg,
+            result=result,
+            event_payload={"kind": "finished", "phase": "completed", "detail": msg, "result": result},
         )
 
 

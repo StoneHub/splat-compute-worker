@@ -12,11 +12,14 @@ license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]
+colab = [
+  "google-colab-cli==0.8.1; python_version >= '3.12'",
+]
 cuda = [
   "numpy>=1.26",
   "pillow>=10.0",
   "gsplat>=1.5.0",
-  "pycolmap>=4.0.0",
+  "pycolmap-cuda12>=4.0.0",
   "pytorch-msssim>=1.0.0",
 ]
 dev = [

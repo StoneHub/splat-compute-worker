@@ -426,3 +426,308 @@ def test_remote_payload_ensure_packages_import_mapping(tmp_path: Path, monkeypat
     assert "pillow" not in flat
     events = remote_payload.EVENTS_PATH.read_text(encoding="utf-8").splitlines()
     assert any("gsplat CUDA kernels compile on first use" in line for line in events)
+
+
+def test_server_rejects_chunked_bad_cl_and_oversized_bodies(live_server):
+    import http.client
+    from urllib.parse import urlparse
+
+    base_url, token, _, _ = live_server
+    parsed = urlparse(base_url)
+
+    def _raw_http(method: str, path: str, headers: list[tuple[str, str]], body: bytes = b"") -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        try:
+            conn.putrequest(method, path, skip_host=False, skip_accept_encoding=True)
+            for k, v in headers:
+                conn.putheader(k, v)
+            conn.endheaders()
+            if body:
+                conn.send(body)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    # 1. Transfer-Encoding: chunked must be rejected (400).
+    code, body = _raw_http(
+        "POST",
+        "/v1/jobs",
+        [("Authorization", f"Bearer {token}"), ("Transfer-Encoding", "chunked")],
+        b"0\r\n\r\n",
+    )
+    assert code == 400
+    assert json.loads(body)["error"] == "unsupportedTransferEncoding"
+
+    # 2. Duplicate Content-Length must be rejected (400).
+    code, body = _raw_http(
+        "POST",
+        "/v1/jobs",
+        [
+            ("Authorization", f"Bearer {token}"),
+            ("Content-Length", "2"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    assert code == 400
+    assert json.loads(body)["error"] == "invalidContentLength"
+
+    # 3. Non-decimal Content-Length must be rejected (400).
+    code, body = _raw_http(
+        "POST",
+        "/v1/jobs",
+        [("Authorization", f"Bearer {token}"), ("Content-Length", "+10")],
+    )
+    assert code == 400
+    assert json.loads(body)["error"] == "invalidContentLength"
+
+    # 4. Oversized JSON (> 1 MiB) must be rejected with 413 without reading payload.
+    code, body = _raw_http(
+        "POST",
+        "/v1/jobs",
+        [("Authorization", f"Bearer {token}"), ("Content-Length", str(1024 * 1024 + 1))],
+    )
+    assert code == 413
+    assert json.loads(body)["error"] == "payloadTooLarge"
+
+    # 5. Oversized PUT chunk (> 8 MiB) must be rejected with 413.
+    code, body = _raw_http(
+        "PUT",
+        "/v1/jobs/any-job/files",
+        [("Authorization", f"Bearer {token}"), ("Content-Length", str(8 * 1024 * 1024 + 1))],
+    )
+    assert code == 413
+    assert json.loads(body)["error"] == "payloadTooLarge"
+
+
+def test_keepalive_drains_body_on_start_and_cancel_and_sanitizes_500(live_server, monkeypatch):
+    import http.client
+    from urllib.parse import urlparse
+
+    base_url, token, store, _ = live_server
+    parsed = urlparse(base_url)
+
+    # Create a zero-file job so /start and /cancel work cleanly on a single keep-alive socket.
+    status, _, body = _request(
+        f"{base_url}/v1/jobs",
+        method="POST",
+        token=token,
+        json_body={
+            "jobId": "job-keepalive",
+            "stage": "reconstruct",
+            "attemptId": "ka-1",
+            "sourceCaptureId": "ka-cap",
+            "files": [],
+        },
+    )
+    assert status == 201
+
+    # Conflicting jobId reuse with different submission must return 409 Conflict.
+    status_conflict, _, conflict_body = _request(
+        f"{base_url}/v1/jobs",
+        method="POST",
+        token=token,
+        json_body={
+            "jobId": "job-keepalive",
+            "stage": "train",
+            "attemptId": "ka-1",
+            "sourceCaptureId": "ka-cap",
+            "files": [],
+        },
+    )
+    assert status_conflict == 409
+    assert json.loads(conflict_body)["error"] == "jobConflict"
+
+    # Send POST /cancel with a `{}` JSON body followed by GET /v1/health on the SAME keep-alive connection.
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        conn.request(
+            "POST",
+            "/v1/jobs/job-keepalive/cancel",
+            body=b"{}",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        r1 = conn.getresponse()
+        r1_body = json.loads(r1.read().decode("utf-8"))
+        assert r1.status == 200
+        assert r1_body["state"] == "cancelled"
+
+        conn.request("GET", "/v1/health")
+        r2 = conn.getresponse()
+        r2_body = json.loads(r2.read().decode("utf-8"))
+        assert r2.status == 200
+        assert r2_body["ok"] is True
+    finally:
+        conn.close()
+
+    # Sanitized 500 error must never leak exception text or secrets.
+    def _boom(*args, **kwargs):
+        raise RuntimeError("SECRET_INTERNAL_TRACE_12345")
+
+    monkeypatch.setattr(store, "query_jobs", _boom)
+    code, _, err_body = _request(f"{base_url}/v1/jobs?secretQuery=shouldNotLog", token=token)
+    assert code == 500
+    assert b"SECRET_INTERNAL_TRACE_12345" not in err_body
+    assert json.loads(err_body) == {"error": "internalError", "message": "Internal server error"}
+
+    # Structured JSONL log exists and NEVER contains bearer token or raw query strings.
+    log_path = store.data_dir / "logs" / "bridge.jsonl"
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert token not in log_text
+    assert "Authorization" not in log_text
+    assert "shouldNotLog" not in log_text
+    entries = [json.loads(line) for line in log_text.splitlines() if line.strip()]
+    assert any(e.get("event") == "http_request" and e.get("path") == "/v1/jobs" for e in entries)
+
+
+def test_store_terminal_event_atomicity_and_restart_interruption_recovery(tmp_path: Path):
+    store = JobStore(tmp_path / "atom-data")
+
+    # 1. Atomic finish_job commits terminal event + state together so SSE sees final event before closing.
+    rec, _ = store.create_or_get_job(
+        {
+            "jobId": "job-atomic",
+            "stage": "reconstruct",
+            "attemptId": "a1",
+            "sourceCaptureId": "c1",
+            "files": [],
+        }
+    )
+    store.mark_state(rec.job_id, "running")
+
+    observed: dict[str, Any] = {}
+
+    def _sse_listener():
+        events, state = store.wait_for_events(rec.job_id, 0, timeout=5.0)
+        observed["events"] = events
+        observed["state"] = state
+
+    listener = threading.Thread(target=_sse_listener, daemon=True)
+    listener.start()
+    time.sleep(0.05)
+
+    res = {"status": "succeeded", "message": "all good", "artifacts": []}
+    store.finish_job(
+        rec.job_id,
+        "succeeded",
+        message="all good",
+        result=res,
+        event_payload={"kind": "finished", "phase": "completed", "detail": "all good", "result": res},
+    )
+    listener.join(timeout=3.0)
+    assert observed["state"] == "succeeded"
+    assert len(observed["events"]) == 1
+    assert observed["events"][0]["kind"] == "finished"
+
+    # 2. Restart interruption recovery marks running/queued jobs as interrupted cleanly.
+    rec_run, _ = store.create_or_get_job(
+        {
+            "jobId": "job-was-running",
+            "stage": "train",
+            "attemptId": "a2",
+            "sourceCaptureId": "c2",
+            "files": [],
+        }
+    )
+    store.mark_state(rec_run.job_id, "running")
+
+    rec_q, _ = store.create_or_get_job(
+        {
+            "jobId": "job-was-queued",
+            "stage": "train",
+            "attemptId": "a3",
+            "sourceCaptureId": "c3",
+            "files": [],
+        }
+    )
+    store.mark_state(rec_q.job_id, "queued")
+
+    restarted = JobStore(tmp_path / "atom-data")
+    r_run = restarted.get_job("job-was-running")
+    r_q = restarted.get_job("job-was-queued")
+    r_done = restarted.get_job("job-atomic")
+    assert r_run is not None and r_run.state == "interrupted"
+    assert r_q is not None and r_q.state == "interrupted"
+    assert r_done is not None and r_done.state == "succeeded"
+    assert any(ev["kind"] == "failed" for ev in restarted.read_events_after("job-was-running", 0))
+
+
+def test_runner_serializes_concurrent_jobs_and_releases_refs(tmp_path: Path):
+    from splat_compute_worker.runners import JobRunner
+
+    store = JobStore(tmp_path / "conc-data")
+    active = {"now": 0, "max": 0}
+    lock = threading.Lock()
+
+    class _CountingRunner(JobRunner):
+        provider_name = "counting"
+
+        def execute(self, rec, cancel_ev):
+            with lock:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            time.sleep(0.08)
+            with lock:
+                active["now"] -= 1
+            res = {"status": "succeeded", "message": "done", "artifacts": []}
+            self.store.finish_job(
+                rec.job_id,
+                "succeeded",
+                message="done",
+                result=res,
+                event_payload={"kind": "finished", "phase": "completed", "detail": "done", "result": res},
+            )
+
+    runner = _CountingRunner(store)
+    for jid in ("j1", "j2", "j3"):
+        store.create_or_get_job(
+            {"jobId": jid, "stage": "train", "attemptId": jid, "sourceCaptureId": jid, "files": []}
+        )
+        runner.start(jid)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if all(store.get_job(j).state == "succeeded" for j in ("j1", "j2", "j3")):
+            break
+        time.sleep(0.02)
+
+    assert active["max"] == 1
+    # Wait briefly for thread finally block to release dict references.
+    time.sleep(0.05)
+    assert runner._threads == {}
+    assert runner._cancel_events == {}
+
+
+def test_rotating_jsonl_logger_rotates_and_short_read_rejected(live_server, tmp_path: Path):
+    import socket
+    from urllib.parse import urlparse
+
+    from splat_compute_worker.server import RotatingJSONLLogger
+
+    # 1. Verify RotatingJSONLLogger rotates at max_bytes.
+    log_file = tmp_path / "logs" / "bridge.jsonl"
+    logger = RotatingJSONLLogger(log_file, max_bytes=1024, backup_count=2)
+    for idx in range(40):
+        logger.write({"event": "http_request", "method": "GET", "path": f"/v1/item/{idx}", "status": 200})
+    assert log_file.is_file()
+    assert log_file.with_name("bridge.jsonl.1").is_file()
+
+    # 2. Verify short read (client claims Content-Length: 100 then closes after 5 bytes) is handled cleanly.
+    base_url, token, _, _ = live_server
+    parsed = urlparse(base_url)
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=5) as sock:
+        req = (
+            f"POST /v1/jobs HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{parsed.port}\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            f"Content-Length: 100\r\n"
+            f"\r\n"
+            f"short"
+        ).encode("utf-8")
+        sock.sendall(req)
+        sock.shutdown(socket.SHUT_WR)
+        resp = sock.recv(4096)
+    assert b"400" in resp.splitlines()[0]
+    assert b"incompleteBody" in resp
