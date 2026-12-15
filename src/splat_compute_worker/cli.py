@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import plistlib
@@ -14,6 +15,25 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+
+def _acquire_data_dir_lock(data_dir: Path) -> Any:
+    """Acquire an exclusive non-blocking lock on `<data_dir>/.bridge.lock` before recovery."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / ".bridge.lock"
+    handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        handle.close()
+        raise RuntimeError(
+            f"Another bridge/worker instance already owns data dir {data_dir.resolve()}."
+        ) from exc
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"{os.getpid()}\n")
+    handle.flush()
+    return handle
 
 from .colab_bridge import (
     DEFAULT_TOKEN_PATH,
@@ -114,19 +134,33 @@ def main_worker(argv: list[str] | None = None) -> int:
         if args.runner != "mock" or not is_loopback_host(args.host):
             parser.error("--no-auth is allowed only with `--runner mock` on loopback (127.0.0.1/localhost/::1).")
 
+    if not args.no_auth and not args.token and not is_loopback_host(args.host):
+        parser.error("Non-loopback workers require an explicit --token or SPLAT_WORKER_TOKEN.")
+
     ephemeral_token = not args.no_auth and not args.token
     token = "" if args.no_auth else (args.token or secrets.token_urlsafe(32))
-    store = JobStore(args.data_dir)
-    runner: JobRunner = MockRunner(store) if args.runner == "mock" else LocalCUDARunner(store)
-    return _serve(
-        args.host,
-        args.port,
-        args.data_dir,
-        token,
-        runner,
-        "splat-compute-worker",
-        show_token=ephemeral_token,
-    )
+    try:
+        lock_handle = _acquire_data_dir_lock(args.data_dir)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    try:
+        store = JobStore(args.data_dir)
+        runner: JobRunner = MockRunner(store) if args.runner == "mock" else LocalCUDARunner(store)
+        return _serve(
+            args.host,
+            args.port,
+            args.data_dir,
+            token,
+            runner,
+            "splat-compute-worker",
+            show_token=ephemeral_token,
+        )
+    finally:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_handle.close()
 
 
 def _probe_local_endpoint(host: str, port: int, timeout: float = 1.5) -> dict[str, Any]:
@@ -542,48 +576,60 @@ def main_colab_bridge(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             parser.error(str(exc))
 
-    store = JobStore(args.data_dir)
-    runner = ColabBridgeRunner(
-        store,
-        config=ColabBridgeConfig(
-            gpu=args.gpu,
-            poll_interval_seconds=args.poll_interval,
-            colab_config=args.colab_config,
-        ),
-    )
+    try:
+        lock_handle = _acquire_data_dir_lock(args.data_dir)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
-    leftover = load_owned_sessions(args.data_dir)
-    if leftover:
-        print(
-            f"[splats-colab-bridge] Found {len(leftover)} leftover owned Colab session(s); attempting recovery...",
-            file=sys.stderr,
-            flush=True,
+    try:
+        store = JobStore(args.data_dir)
+        runner = ColabBridgeRunner(
+            store,
+            config=ColabBridgeConfig(
+                gpu=args.gpu,
+                poll_interval_seconds=args.poll_interval,
+                colab_config=args.colab_config,
+            ),
         )
-        unresolved = runner.reconcile_owned_sessions()
-        if unresolved:
+
+        leftover = load_owned_sessions(args.data_dir)
+        if leftover:
             print(
-                "[splats-colab-bridge] WARNING: Could not confirm stop for session(s): "
-                + ", ".join(unresolved)
-                + ". Verify manually with `colab sessions` / `colab stop -s <session>`.",
+                f"[splats-colab-bridge] Found {len(leftover)} leftover owned Colab session(s); attempting recovery...",
                 file=sys.stderr,
                 flush=True,
             )
+            unresolved = runner.reconcile_owned_sessions()
+            if unresolved:
+                print(
+                    "[splats-colab-bridge] WARNING: Could not confirm stop for session(s): "
+                    + ", ".join(unresolved)
+                    + ". Verify manually with `colab sessions` / `colab stop -s <session>`.",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
-    try:
-        store.garbage_collect(protected_job_ids=runner._protected_job_ids())
-    except Exception:
-        pass
+        try:
+            store.garbage_collect(protected_job_ids=runner._protected_job_ids())
+        except Exception:
+            pass
 
-    return _serve(
-        args.host,
-        args.port,
-        args.data_dir,
-        token,
-        runner,
-        "splats-colab-bridge",
-        token_file=token_file_used,
-        show_token=False,
-    )
+        return _serve(
+            args.host,
+            args.port,
+            args.data_dir,
+            token,
+            runner,
+            "splats-colab-bridge",
+            token_file=token_file_used,
+            show_token=False,
+        )
+    finally:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_handle.close()
 
 
 if __name__ == "__main__":

@@ -1001,3 +1001,100 @@ def test_print_launchd_valid_plist_and_no_credentials(tmp_path: Path, capsys):
     assert Path(plist["StandardOutPath"]).is_absolute()
     assert Path(plist["StandardErrorPath"]).is_absolute()
     assert str(data_dir.resolve()) in plist["StandardOutPath"]
+
+
+def test_second_bridge_refuses_locked_data_dir_without_touching_running_jobs(tmp_path: Path, monkeypatch):
+    data_dir = tmp_path / "locked-data"
+    token_file = tmp_path / "locked-cfg" / "token"
+    store = JobStore(data_dir)
+    _make_job(store, "job-live")
+    store.mark_state("job-live", "running", message="busy")
+
+    lock = cli._acquire_data_dir_lock(data_dir)
+    try:
+        rc = cli.main_colab_bridge(
+            ["--data-dir", str(data_dir), "--token-file", str(token_file), "--port", "0"]
+        )
+        assert rc == 1
+        meta = json.loads((store.job_dir("job-live") / "job.json").read_text(encoding="utf-8"))
+        assert meta["state"] == "running"
+    finally:
+        lock.close()
+
+
+def test_ambiguous_unmapped_colab_sessions_retains_ownership(tmp_path: Path):
+    data_dir = tmp_path / "ambig-data"
+    store = JobStore(data_dir)
+    runner = ColabBridgeRunner(
+        store,
+        command_runner=lambda args, timeout: (
+            subprocess.CompletedProcess(args, 1, "", "stop failed")
+            if "stop" in args
+            else subprocess.CompletedProcess(args, 0, "[?] gpu-l4-unmapped (running)\n", "")
+        ),
+    )
+    runner._record_owned_session("splat-deadbeef1234", "job-1")
+    assert runner.stop_session("splat-deadbeef1234") is False
+    from splat_compute_worker.colab_bridge import load_owned_sessions
+    owned = load_owned_sessions(data_dir)
+    assert "splat-deadbeef1234" in owned
+    assert owned["splat-deadbeef1234"]["state"] == "unresolved"
+
+
+def test_detached_worker_death_fails_job_and_stops_vm(tmp_path: Path):
+    store = JobStore(tmp_path / "dead-worker")
+    _make_job(store, "job-dead-worker")
+    commands: list[list[str]] = []
+
+    def fake_colab(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        commands.append(list(args))
+        if len(args) > 1 and args[1] == "exec" and "_colab_poll.py" in args[-1]:
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                'SPLAT_POLL_JSON:{"events":[],"finished":false,"workerAlive":false}',
+                "",
+            )
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    rec = _run_to_completion(store, "job-dead-worker", fake_colab)
+    assert rec is not None and rec.state == "failed"
+    assert "exited unexpectedly" in (rec.message or "")
+    assert any(cmd[1:3] == ["stop", "-s"] for cmd in commands)
+
+
+def test_gc_protects_freshly_finished_job_artifacts(tmp_path: Path):
+    store = JobStore(tmp_path / "fresh-gc")
+    _make_job(store, "job-fresh-done")
+    art = store.artifacts_dir("job-fresh-done") / "final.ply"
+    art.write_bytes(b"P" * 4096)
+    store.finish_job(
+        "job-fresh-done",
+        "succeeded",
+        message="done",
+        result={"status": "succeeded", "message": "done", "artifacts": []},
+        event_payload={"kind": "finished", "phase": "completed", "detail": "done"},
+    )
+    report = store.garbage_collect(max_bytes=1, max_age_days=7.0, min_artifact_retention_seconds=3600.0)
+    assert "job-fresh-done" not in report["removedJobs"]
+    assert art.is_file()
+
+
+def test_non_loopback_worker_requires_explicit_token(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("SPLAT_WORKER_TOKEN", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        cli.main_worker(["--host", "0.0.0.0", "--data-dir", str(tmp_path / "w")])
+    assert exc.value.code != 0
+
+
+def test_canonical_job_id_rejects_path_like_variants(tmp_path: Path):
+    store = JobStore(tmp_path / "canon")
+    with pytest.raises(ValueError, match="Invalid jobId"):
+        store.create_or_get_job(
+            {"jobId": "nested/id", "stage": "reconstruct", "attemptId": "a1", "sourceCaptureId": "c1", "files": []}
+        )
+    with pytest.raises(ValueError, match="Invalid jobId"):
+        store.create_or_get_job(
+            {"jobId": "bad..id", "stage": "reconstruct", "attemptId": "a1", "sourceCaptureId": "c1", "files": []}
+        )
+

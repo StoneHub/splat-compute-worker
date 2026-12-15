@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import posixpath
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -111,6 +112,20 @@ def validate_file_manifest(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_job_id(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if cleaned in (".", "..") or ".." in cleaned or not _JOB_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid jobId {raw!r}: must be a single canonical identifier")
+    return cleaned
+
+
 def validate_job_submission(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate a POST /v1/jobs payload and normalize defaults."""
     stage = str(payload.get("stage", "")).strip()
@@ -149,7 +164,7 @@ def validate_job_submission(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
     return {
-        "jobId": str(payload.get("jobId") or "").strip() or None,
+        "jobId": validate_job_id(payload.get("jobId")),
         "stage": stage,
         "attemptId": attempt_id,
         "sourceCaptureId": source_capture_id,

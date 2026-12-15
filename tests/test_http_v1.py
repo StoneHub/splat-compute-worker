@@ -728,6 +728,12 @@ def test_rotating_jsonl_logger_rotates_and_short_read_rejected(live_server, tmp_
         ).encode("utf-8")
         sock.sendall(req)
         sock.shutdown(socket.SHUT_WR)
-        resp = sock.recv(4096)
+        chunks = []
+        while True:
+            part = sock.recv(4096)
+            if not part:
+                break
+            chunks.append(part)
+        resp = b"".join(chunks)
     assert b"400" in resp.splitlines()[0]
     assert b"incompleteBody" in resp

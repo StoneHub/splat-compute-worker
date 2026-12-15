@@ -26,7 +26,8 @@ Requires Python 3.12+ for the `[colab]` extra (`google-colab-cli==0.8.1`). Base 
 ### 1. Install
 
 ```bash
-uv tool install --python 3.13 "splat-compute-worker[colab]"
+uv tool install --python 3.13 --with-executables-from google-colab-cli \
+  "splat-compute-worker[colab] @ git+https://github.com/StoneHub/splat-compute-worker.git"
 ```
 
 ### 2. Verify setup and sign in (allocates no GPU)

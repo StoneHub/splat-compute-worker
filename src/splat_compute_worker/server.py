@@ -114,6 +114,9 @@ class SplatComputeHTTPServer(ThreadingHTTPServer):
         self.bearer_token = bearer_token if bearer_token is not None else secrets.token_urlsafe(32)
         self.worker_id = worker_id or f"worker-{uuid.uuid4().hex[:10]}"
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
+        if ":" in server_address[0]:
+            import socket
+            self.address_family = socket.AF_INET6
         self.structured_logger = RotatingJSONLLogger(
             log_path or (store.data_dir / "logs" / "bridge.jsonl")
         )

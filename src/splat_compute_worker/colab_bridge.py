@@ -421,6 +421,7 @@ class ColabBridgeConfig:
     upload_part_bytes: int = DEFAULT_COLAB_UPLOAD_PART_BYTES
     colab_config: str | None = None  # optional path passed to `colab --config <path>`
     max_poll_timeouts: int = 6  # consecutive `colab exec` poll timeouts tolerated before failing
+    max_job_duration_seconds: float = 12 * 3600.0
     status_cache_ttl_seconds: float = DEFAULT_STATUS_CACHE_TTL_SECONDS
 
 
@@ -568,7 +569,7 @@ class ColabBridgeRunner(JobRunner):
         return proc
 
     def _session_absent_on_server(self, session: str) -> bool:
-        """Confirm via `colab sessions` that `session` is no longer present."""
+        """Confirm via `colab sessions` that `session` is absent (retaining ownership if ambiguous)."""
         try:
             proc = self._colab("sessions", timeout=30, check=False)
         except (subprocess.TimeoutExpired, OSError):
@@ -576,6 +577,11 @@ class ColabBridgeRunner(JobRunner):
         if proc.returncode != 0:
             return False
         out = proc.stdout or ""
+        if "no active sessions" in out.lower():
+            return True
+        # Unmapped `[?]` assignments could be our orphaned VM; retain ownership so user/doctor warns.
+        if "[?]" in out:
+            return False
         pattern = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(session)}(?![A-Za-z0-9_-])")
         return pattern.search(out) is None
 
@@ -765,44 +771,12 @@ class ColabBridgeRunner(JobRunner):
                     kind = ev.get("kind")
                     if kind in ("finished", "failed", "cancelled"):
                         final_state = "succeeded" if kind == "finished" else kind
-                        if kind == "finished":
-                            rec_after = self.store.get_job(job_id)
-                            arts = list(rec_after.artifacts) if rec_after else []
-                            res = {
-                                "status": "succeeded",
-                                "message": ev.get("detail") or "Colab job succeeded",
-                                "artifacts": arts,
-                            }
-                            ev["result"] = res
-                            self.store.finish_job(
-                                job_id,
-                                "succeeded",
-                                message=res["message"],
-                                result=res,
-                                event_payload=ev,
-                            )
-                        elif kind == "failed":
-                            msg = ev.get("detail") or "Colab job failed"
-                            res = {"status": "failed", "message": msg, "artifacts": []}
-                            ev["result"] = res
-                            self.store.finish_job(
-                                job_id,
-                                "failed",
-                                message=msg,
-                                result=res,
-                                event_payload=ev,
-                            )
-                        else:
-                            msg = ev.get("detail") or "Colab job cancelled"
-                            res = {"status": "cancelled", "message": msg, "artifacts": []}
-                            ev["result"] = res
-                            self.store.finish_job(
-                                job_id,
-                                "cancelled",
-                                message=msg,
-                                result=res,
-                                event_payload=ev,
-                            )
+                        rec_after = self.store.get_job(job_id) if kind == "finished" else None
+                        arts = list(rec_after.artifacts) if rec_after else []
+                        msg = ev.get("detail") or f"Colab job {final_state}"
+                        res = {"status": final_state, "message": msg, "artifacts": arts}
+                        ev["result"] = res
+                        self.store.finish_job(job_id, final_state, message=msg, result=res, event_payload=ev)
                     else:
                         self.store.append_event(job_id, ev)
 
@@ -810,6 +784,12 @@ class ColabBridgeRunner(JobRunner):
                     if final_state is None:
                         raise RuntimeError("Colab remote job exited without emitting a terminal event")
                     break
+                if payload.get("workerAlive") is False:
+                    raise RuntimeError("Colab detached worker process exited unexpectedly without completing")
+                if (time.monotonic() - t0) > self.config.max_job_duration_seconds:
+                    raise RuntimeError(
+                        f"Colab job exceeded maximum duration ({int(self.config.max_job_duration_seconds)}s)"
+                    )
 
             if cancel_ev.is_set() and final_state is None:
                 self._emit_cancelled(job_id, "Colab job cancelled and VM stopped")
@@ -931,12 +911,14 @@ print("UNPACK_OK")
         p.write_text(
             """import os, subprocess
 os.makedirs("/content/job_out", exist_ok=True)
-subprocess.Popen(
+proc = subprocess.Popen(
     ["python3", "-u", "/content/run_splat_job.py"],
     stdout=open("/content/job_out/stdout.log", "w"),
     stderr=subprocess.STDOUT,
     start_new_session=True,
 )
+with open("/content/job_out/worker.pid", "w", encoding="utf-8") as fh:
+    fh.write(str(proc.pid))
 print("LAUNCHED")
 """,
             encoding="utf-8",
@@ -955,9 +937,23 @@ if os.path.exists(ev_path):
     for line in lines[{offset_lines}:]:
         line = line.strip()
         if line:
-            events.append(json.loads(line))
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                break
 finished = os.path.exists("/content/job_out/DONE")
-print("SPLAT_POLL_JSON:" + json.dumps({{"events": events, "finished": finished}}))
+worker_alive = True
+pid_path = "/content/job_out/worker.pid"
+if not finished and os.path.exists(pid_path):
+    try:
+        pid = int(open(pid_path, "r", encoding="utf-8").read().strip())
+        os.kill(pid, 0)
+        stat_path = f"/proc/{{pid}}/stat"
+        if os.path.exists(stat_path) and " Z " in open(stat_path, "r", encoding="utf-8").read():
+            worker_alive = False
+    except (ValueError, ProcessLookupError, OSError):
+        worker_alive = False
+print("SPLAT_POLL_JSON:" + json.dumps({{"events": events, "finished": finished, "workerAlive": worker_alive}}))
 """,
             encoding="utf-8",
         )

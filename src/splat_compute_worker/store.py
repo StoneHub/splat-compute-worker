@@ -649,6 +649,7 @@ class JobStore:
         max_age_days: float = DEFAULT_GC_MAX_AGE_DAYS,
         dry_run: bool = False,
         protected_job_ids: set[str] | None = None,
+        min_artifact_retention_seconds: float = 3600.0,
     ) -> dict[str, Any]:
         """Purge expired or over-budget terminal jobs and capture-cache LRU while protecting active work."""
         now = time.time()
@@ -743,6 +744,7 @@ class JobStore:
                     _remove_cache_file(fpath, size)
 
             # 2a. Size-budget eviction: first strip staging/inputs from surviving terminal jobs.
+            stripped_staging_bytes: dict[str, int] = {}
             if remaining_bytes > max_bytes:
                 for _ts, jid, _jdir, _size in terminal_jobs:
                     if remaining_bytes <= max_bytes:
@@ -759,6 +761,7 @@ class JobStore:
                             else:
                                 sp.unlink(missing_ok=True)
                     if freed_staging > 0:
+                        stripped_staging_bytes[jid] = freed_staging
                         cleaned_staging_jobs.append(jid)
                         remaining_bytes = max(0, remaining_bytes - freed_staging)
 
@@ -771,14 +774,19 @@ class JobStore:
                         continue
                     _remove_cache_file(fpath, size)
 
-            # 2c. Size-budget eviction: oldest remaining terminal jobs (including artifacts).
+            # 2c. Size-budget eviction: oldest remaining terminal jobs (protecting freshly finished outputs).
             if remaining_bytes > max_bytes:
-                for _ts, jid, jdir, orig_size in terminal_jobs:
+                recent_cutoff = now - max(0.0, min_artifact_retention_seconds)
+                for ts, jid, jdir, orig_size in terminal_jobs:
                     if remaining_bytes <= max_bytes:
                         break
-                    if jid in removed_job_set:
+                    if jid in removed_job_set or ts > recent_cutoff:
                         continue
-                    cur_size = _dir_size_bytes(jdir) if not dry_run else orig_size
+                    cur_size = (
+                        _dir_size_bytes(jdir)
+                        if not dry_run
+                        else max(0, orig_size - stripped_staging_bytes.get(jid, 0))
+                    )
                     _remove_job(jid, jdir, cur_size)
 
             # Clean up empty capture-cache subdirectories.
