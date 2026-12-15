@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import array
 import gc
 import math
 import os
+import re
 import struct
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,25 +26,16 @@ VALID_SURFACE_KINDS = frozenset({"water", "glass"})
 DEFAULT_MAX_SPLAT_FILE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 MAX_PLY_HEADER_BYTES = 64 * 1024  # 64 KiB
 MAX_PLY_VERTICES = 50_000_000
+PLY_VALIDATE_CHUNK_VERTICES = 65_536
 
-_PLY_SCALAR_TYPES: dict[str, tuple[str, int, bool]] = {
-    "char": ("b", 1, False),
-    "int8": ("b", 1, False),
-    "uchar": ("B", 1, False),
-    "uint8": ("B", 1, False),
-    "short": ("h", 2, False),
-    "int16": ("h", 2, False),
-    "ushort": ("H", 2, False),
-    "uint16": ("H", 2, False),
-    "int": ("i", 4, False),
-    "int32": ("i", 4, False),
-    "uint": ("I", 4, False),
-    "uint32": ("I", 4, False),
+DIFIX_REF_HF_REVISION = "d4830559772a5795c9d136302c5b197d6418d3fb"
+
+_PLY_FLOAT32_TYPES: dict[str, tuple[str, int, bool]] = {
     "float": ("f", 4, True),
     "float32": ("f", 4, True),
-    "double": ("d", 8, True),
-    "float64": ("d", 8, True),
 }
+_SH_REST_COUNT_TO_DEGREE: dict[int, int] = {0: 0, 9: 1, 24: 2, 45: 3}
+_F_REST_NAME_RE = re.compile(r"^f_rest_(0|[1-9][0-9]*)$")
 
 REQUIRED_3DGS_PROPERTIES = frozenset(
     {
@@ -132,15 +126,24 @@ def parse_env_refine_models() -> list[str]:
     return models
 
 
+def resolve_difix_ref_revision(explicit: str | None = None) -> str:
+    """Resolve pinned Hugging Face commit revision for `nvidia/difix_ref`."""
+    raw = explicit if explicit is not None else os.environ.get("SPLAT_DIFIX_REF_REVISION")
+    cleaned = (raw or "").strip()
+    return cleaned or DIFIX_REF_HF_REVISION
+
+
 def is_cuda_enhancer_installed(model_id: str) -> bool:
-    """Return True if runtime dependencies for a CUDA refine enhancer are importable."""
+    """Return True if an implemented adapter and its runtime CUDA dependencies are available."""
+    if model_id not in ENHANCER_REGISTRY:
+        return False
     if model_id == "difix_ref":
         try:
             import diffusers  # noqa: F401
             import gsplat  # noqa: F401
             import torch  # noqa: F401
 
-            return bool(torch.cuda.is_available())
+            return bool(hasattr(diffusers, "DiffusionPipeline") and torch.cuda.is_available())
         except Exception:
             return False
     if model_id == "genfusion":
@@ -149,7 +152,7 @@ def is_cuda_enhancer_installed(model_id: str) -> bool:
             import gsplat  # noqa: F401
             import torch  # noqa: F401
 
-            return bool(torch.cuda.is_available())
+            return bool(hasattr(genfusion, "load_enhancer") and torch.cuda.is_available())
         except Exception:
             return False
     return False
@@ -218,15 +221,17 @@ def parse_ply_header(
     cur_name: str | None = None
     cur_count = 0
     cur_props: list[tuple[str, str, int, bool]] = []
+    cur_prop_names: set[str] = set()
 
     def _flush_element() -> None:
-        nonlocal cur_name, cur_count, cur_props
+        nonlocal cur_name, cur_count, cur_props, cur_prop_names
         if cur_name is not None:
             stride = sum(p[2] for p in cur_props)
             elements.append(PlyElementSpec(cur_name, cur_count, tuple(cur_props), stride))
             cur_name = None
             cur_count = 0
             cur_props = []
+            cur_prop_names = set()
 
     for line in lines[1:]:
         if line == "end_header":
@@ -250,17 +255,22 @@ def parse_ply_header(
             if len(tokens) != 3:
                 raise ValueError(f"Malformed PLY element line: {line!r}")
             ename = tokens[1]
+            if ename != "vertex":
+                raise ValueError(
+                    f"Unsupported PLY element {ename!r}; only a single 'element vertex' is supported"
+                )
+            if elements:
+                raise ValueError("Multiple PLY elements are not supported; expected single 'element vertex'")
             try:
                 ecount = int(tokens[2])
             except ValueError as exc:
                 raise ValueError(f"Invalid PLY element count in {line!r}") from exc
             if ecount < 0:
                 raise ValueError(f"Negative PLY element count in {line!r}")
-            if ename == "vertex" and any(e.name == "vertex" for e in elements):
-                raise ValueError("Duplicate 'element vertex' in PLY header")
             cur_name = ename
             cur_count = ecount
             cur_props = []
+            cur_prop_names = set()
         elif kw == "property":
             if cur_name is None:
                 raise ValueError(f"PLY property declared before element: {line!r}")
@@ -271,9 +281,14 @@ def parse_ply_header(
             if len(tokens) != 3:
                 raise ValueError(f"Malformed PLY property line: {line!r}")
             ptype, pname = tokens[1], tokens[2]
-            spec = _PLY_SCALAR_TYPES.get(ptype)
+            if pname in cur_prop_names:
+                raise ValueError(f"Duplicate PLY property name {pname!r} in element {cur_name!r}")
+            spec = _PLY_FLOAT32_TYPES.get(ptype)
             if spec is None:
-                raise ValueError(f"Unsupported PLY property type {ptype!r}")
+                raise ValueError(
+                    f"Unsupported PLY vertex property type {ptype!r} for {pname!r}; only float/float32 is supported"
+                )
+            cur_prop_names.add(pname)
             cur_props.append((pname, spec[0], spec[1], spec[2]))
         else:
             raise ValueError(f"Unsupported PLY header directive: {line!r}")
@@ -283,9 +298,10 @@ def parse_ply_header(
     if fmt_seen is None:
         raise ValueError("PLY header missing format declaration")
 
-    vertex_elem = next((e for e in elements if e.name == "vertex"), None)
-    if vertex_elem is None:
-        raise ValueError("PLY header missing 'element vertex'")
+    if len(elements) != 1 or elements[0].name != "vertex":
+        raise ValueError("PLY header must contain exactly one 'element vertex'")
+
+    vertex_elem = elements[0]
     if vertex_elem.count <= 0:
         raise ValueError("PLY vertex count must be > 0")
     if vertex_elem.count > max_vertices:
@@ -295,26 +311,25 @@ def parse_ply_header(
     missing = sorted(REQUIRED_3DGS_PROPERTIES - set(prop_map.keys()))
     if missing:
         raise ValueError(f"PLY missing required 3DGS vertex properties: {', '.join(missing)}")
-    for req_name in REQUIRED_3DGS_PROPERTIES:
-        if not prop_map[req_name][3]:
-            raise ValueError(f"PLY property {req_name!r} must be a floating-point type")
 
-    rest_count = sum(1 for name in prop_map if name.startswith("f_rest_"))
-    if rest_count == 0:
-        sh_degree = 0
-    elif rest_count == 9:
-        sh_degree = 1
-    elif rest_count == 24:
-        sh_degree = 2
-    elif rest_count == 45:
-        sh_degree = 3
-    else:
-        # Derive conservative degree if non-standard multiple of 3.
-        sh_degree = 0
-        for deg in (3, 2, 1):
-            if rest_count >= 3 * ((deg + 1) ** 2 - 1):
-                sh_degree = deg
-                break
+    rest_names = [name for name in prop_map if name.startswith("f_rest_")]
+    rest_indices: list[int] = []
+    for name in rest_names:
+        m = _F_REST_NAME_RE.match(name)
+        if m is None:
+            raise ValueError(f"Malformed SH rest property name {name!r}; expected canonical f_rest_<index>")
+        rest_indices.append(int(m.group(1)))
+
+    rest_count = len(rest_indices)
+    if rest_count not in _SH_REST_COUNT_TO_DEGREE:
+        raise ValueError(
+            f"Unsupported f_rest_* count {rest_count}; expected one of {sorted(_SH_REST_COUNT_TO_DEGREE)}"
+        )
+    if rest_count > 0 and set(rest_indices) != set(range(rest_count)):
+        raise ValueError(
+            f"Non-contiguous f_rest_* indices; expected exact range 0..{rest_count - 1}"
+        )
+    sh_degree = _SH_REST_COUNT_TO_DEGREE[rest_count]
 
     return PlyHeaderInfo(
         header_bytes=header_end,
@@ -326,76 +341,54 @@ def parse_ply_header(
     )
 
 
+def _check_float32_buffer_finite(buf: bytes) -> bool:
+    """Verify every little-endian float32 value in `buf` is finite (fast NumPy or stdlib array)."""
+    try:
+        import numpy as np
+
+        return bool(np.isfinite(np.frombuffer(buf, dtype="<f4")).all())
+    except ImportError:
+        floats = array.array("f")
+        floats.frombytes(buf)
+        if sys.byteorder != "little":
+            floats.byteswap()
+        return all(map(math.isfinite, floats))
+
+
 def validate_splat_ply_file(
     path: Path,
     *,
     max_header_bytes: int = MAX_PLY_HEADER_BYTES,
     max_vertices: int = MAX_PLY_VERTICES,
-    max_sample_vertices: int = 16_384,
+    chunk_vertices: int = PLY_VALIDATE_CHUNK_VERTICES,
 ) -> PlyHeaderInfo:
-    """Validate binary 3DGS PLY header, exact byte size, and finite float values."""
+    """Validate binary little-endian float32 3DGS PLY header, exact size, and 100% of vertex floats."""
     info = parse_ply_header(
         path, max_header_bytes=max_header_bytes, max_vertices=max_vertices
     )
     actual_size = path.stat().st_size
-    expected_size = info.header_bytes + sum(e.count * e.stride for e in info.elements)
+    expected_size = info.header_bytes + info.vertex_count * info.vertex_stride
     if actual_size != expected_size:
         raise ValueError(
             f"PLY byte size mismatch: expected {expected_size} bytes from header, got {actual_size}"
         )
 
-    # Locate vertex byte offset (usually immediately after header).
-    vertex_offset = info.header_bytes
-    for elem in info.elements:
-        if elem.name == "vertex":
-            break
-        vertex_offset += elem.count * elem.stride
-
-    # Build struct unpacker for vertex row and check core float fields for NaN/Inf.
-    fmt = "<" + "".join(p[1] for p in info.vertex_properties)
-    row_struct = struct.Struct(fmt)
-    core_indices = [
-        idx
-        for idx, p in enumerate(info.vertex_properties)
-        if p[0] in REQUIRED_3DGS_PROPERTIES
-    ]
-
     n = info.vertex_count
     stride = info.vertex_stride
-    if n <= max_sample_vertices:
-        indices = range(n)
-    else:
-        step = max(1, n // max_sample_vertices)
-        sampled = list(range(0, n, step))
-        if sampled[-1] != n - 1:
-            sampled.append(n - 1)
-        indices = sampled
+    batch_rows = max(1, int(chunk_vertices))
 
     with path.open("rb") as handle:
-        if isinstance(indices, range) and indices.step == 1:
-            handle.seek(vertex_offset)
-            batch_rows = 4096
-            remaining = n
-            while remaining > 0:
-                take = min(batch_rows, remaining)
-                buf = handle.read(take * stride)
-                if len(buf) != take * stride:
-                    raise ValueError("Unexpected EOF while reading PLY vertex records")
-                for row in row_struct.iter_unpack(buf):
-                    for idx in core_indices:
-                        if not math.isfinite(row[idx]):
-                            raise ValueError("PLY contains non-finite (NaN/Inf) splat attribute")
-                remaining -= take
-        else:
-            for row_idx in indices:
-                handle.seek(vertex_offset + row_idx * stride)
-                buf = handle.read(stride)
-                if len(buf) != stride:
-                    raise ValueError("Unexpected EOF while reading PLY vertex record")
-                row = row_struct.unpack(buf)
-                for idx in core_indices:
-                    if not math.isfinite(row[idx]):
-                        raise ValueError("PLY contains non-finite (NaN/Inf) splat attribute")
+        handle.seek(info.header_bytes)
+        remaining = n
+        while remaining > 0:
+            take = min(batch_rows, remaining)
+            expected_chunk = take * stride
+            buf = handle.read(expected_chunk)
+            if len(buf) != expected_chunk:
+                raise ValueError("Unexpected EOF while reading PLY vertex records")
+            if not _check_float32_buffer_finite(buf):
+                raise ValueError("PLY contains non-finite (NaN/Inf) splat attribute")
+            remaining -= take
 
     return info
 
@@ -917,6 +910,28 @@ def split_holdout_indices(num_frames: int, holdout_stride: int = 8) -> tuple[lis
     return train, holdout
 
 
+def should_use_real_view(
+    global_step_index: int,
+    anchor_real_view_weight: float,
+    *,
+    has_enhanced_views: bool = True,
+) -> bool:
+    """Continuous deterministic Bresenham schedule across rounds.
+
+    Ensures even short rounds (e.g. 50 steps at anchorRealViewWeight=0.7) spend the exact
+    configured fraction of steps on enhanced frames instead of starving them.
+    """
+    if not has_enhanced_views:
+        return True
+    w = min(1.0, max(0.0, float(anchor_real_view_weight)))
+    if w <= 0.0:
+        return False
+    if w >= 1.0:
+        return True
+    k = max(0, int(global_step_index))
+    return math.floor((k + 1) * w + 1e-12) > math.floor(k * w + 1e-12)
+
+
 # ---------------------------------------------------------------------------
 # Pluggable Refine Enhancer Interface & Registry
 # ---------------------------------------------------------------------------
@@ -956,13 +971,21 @@ class DifixRefEnhancer(RefineEnhancer):
     model_id = "difix_ref"
     license = "non-commercial"
     repo_id = "nvidia/difix_ref"
+    hf_revision = DIFIX_REF_HF_REVISION
 
-    def __init__(self, repo_id: str | None = None) -> None:
+    def __init__(self, repo_id: str | None = None, hf_revision: str | None = None) -> None:
         self.repo_id = repo_id or self.repo_id
+        self.hf_revision = resolve_difix_ref_revision(hf_revision)
         self._pipe: Any = None
         self._device: str = "cuda"
 
-    def load(self, device: str = "cuda", dtype: str = "bfloat16") -> None:
+    def load(
+        self,
+        device: str = "cuda",
+        dtype: str = "bfloat16",
+        *,
+        low_vram: bool = False,
+    ) -> None:
         import torch
         from diffusers import DiffusionPipeline
 
@@ -970,10 +993,19 @@ class DifixRefEnhancer(RefineEnhancer):
         self._device = device
         self._pipe = DiffusionPipeline.from_pretrained(
             self.repo_id,
+            revision=self.hf_revision,
             trust_remote_code=True,
             torch_dtype=torch_dtype,
         )
         self._pipe.to(device)
+        if low_vram:
+            for attr in ("enable_attention_slicing", "enable_vae_slicing", "enable_vae_tiling"):
+                fn = getattr(self._pipe, attr, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
         if hasattr(self._pipe, "set_progress_bar_config"):
             self._pipe.set_progress_bar_config(disable=True)
 
@@ -1118,6 +1150,32 @@ def clear_cuda_cache() -> None:
         pass
 
 
+def reset_cuda_peak_memory_stats() -> None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+    except Exception:
+        pass
+
+
+def get_cuda_vram_stats() -> dict[str, int]:
+    """Return current & peak CUDA memory_allocated() / memory_reserved() bytes."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return {
+                "allocatedBytes": int(torch.cuda.memory_allocated()),
+                "peakAllocatedBytes": int(torch.cuda.max_memory_allocated()),
+                "reservedBytes": int(torch.cuda.memory_reserved()),
+            }
+    except Exception:
+        pass
+    return {"allocatedBytes": 0, "peakAllocatedBytes": 0, "reservedBytes": 0}
+
+
 def is_oom_error(exc: BaseException) -> bool:
     name = type(exc).__name__.lower()
     if "outofmemory" in name:
@@ -1132,9 +1190,13 @@ def run_with_oom_resolution_backoff(
     initial_resolution: int,
     min_resolution: int = 512,
     on_backoff: Callable[[int, int], None] | None = None,
+    fallback_fn: Callable[[int], Any] | None = None,
+    on_fallback: Callable[[int], None] | None = None,
     clear_cache: Callable[[], None] = clear_cuda_cache,
 ) -> tuple[Any, int]:
-    """Run a GPU step, halving working resolution on OOM before failing cleanly."""
+    """Run a GPU step, halving working resolution down to `min_resolution` on OOM,
+    then optionally attempting a smaller-active-region / chunked-camera fallback before failing cleanly.
+    """
     res = max(min_resolution, int(initial_resolution))
     while True:
         try:
@@ -1145,6 +1207,20 @@ def run_with_oom_resolution_backoff(
             clear_cache()
             next_res = max(min_resolution, res // 2)
             if next_res >= res:
+                if fallback_fn is not None:
+                    if on_fallback is not None:
+                        on_fallback(res)
+                    try:
+                        return fallback_fn(res), res
+                    except Exception as fb_exc:
+                        clear_cache()
+                        if not is_oom_error(fb_exc):
+                            raise
+                        raise RuntimeError(
+                            f"CUDA out of memory even at minimum resolution {res}px and "
+                            "smaller-active-region/chunked-camera fallback; "
+                            "aborting cleanly without truncating parent splats"
+                        ) from fb_exc
                 raise RuntimeError(
                     f"CUDA out of memory even at minimum resolution {res}px; "
                     "aborting cleanly without truncating parent splats"

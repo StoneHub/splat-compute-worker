@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import shutil
+import stat
 import threading
 import time
 import uuid
@@ -42,6 +45,61 @@ _STAGING_FILENAMES = (
     "_colab_poll.py",
     "remote_worker_payload.py",
 )
+
+
+def _ensure_no_symlink_dirs(trusted_base: Path, target_dir: Path) -> None:
+    """Create directories component-by-component from `trusted_base` to `target_dir`, rejecting symlinks."""
+    if trusted_base.is_symlink():
+        raise ValueError(f"Symlink root directory not allowed: {trusted_base!r}")
+    base_resolved = trusted_base.resolve()
+    try:
+        rel = target_dir.relative_to(base_resolved)
+    except ValueError:
+        try:
+            rel = target_dir.relative_to(trusted_base)
+        except ValueError as exc:
+            raise ValueError(f"Directory escapes trusted base: {target_dir!r}") from exc
+    cursor = base_resolved
+    for segment in rel.parts:
+        cursor = cursor / segment
+        if cursor.is_symlink():
+            raise ValueError(f"Symlink directory component not allowed: {segment!r}")
+        if not cursor.exists():
+            cursor.mkdir(exist_ok=True)
+        if cursor.is_symlink() or not cursor.is_dir():
+            raise ValueError(f"Non-directory or symlink path component not allowed: {segment!r}")
+
+
+def _open_regular_nofollow(path: Path, flags: int, mode: int = 0o644) -> int:
+    """Open a regular file with O_NOFOLLOW, rejecting symlinks and non-regular files."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags | nofollow, mode)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Symlink target not allowed: {path.name!r}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Target path is not a regular file: {path.name!r}")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _sha256_regular_nofollow(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute SHA-256 of a regular file opened with O_NOFOLLOW."""
+    digest = hashlib.sha256()
+    fd = _open_regular_nofollow(path, os.O_RDONLY)
+    with os.fdopen(fd, "rb") as handle:
+        while True:
+            block = handle.read(chunk_size)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
 
 
 class JobConflictError(RuntimeError):
@@ -195,17 +253,26 @@ class JobStore:
         folder = _ROLE_FOLDERS.get(role)
         if folder is None:
             raise ValueError(f"Unsupported file role: {role!r}")
-        return self.job_dir(job_id) / "inputs" / folder
+        return safe_resolve_under(self.job_dir(job_id), f"inputs/{folder}")
+
+    def safe_input_path(self, job_id: str, role: str, relative_path: str) -> Path:
+        """Resolve an input file path validating every component from job_dir through inputs/<role>."""
+        folder = _ROLE_FOLDERS.get(role)
+        if folder is None:
+            raise ValueError(f"Unsupported file role: {role!r}")
+        rel = validate_relative_path(relative_path)
+        return safe_resolve_under(self.job_dir(job_id), f"inputs/{folder}/{rel}")
 
     def artifacts_dir(self, job_id: str) -> Path:
-        return self.job_dir(job_id) / "artifacts"
+        return safe_resolve_under(self.job_dir(job_id), "artifacts")
 
     def events_log_path(self, job_id: str) -> Path:
-        return self.job_dir(job_id) / "events.jsonl"
+        return safe_resolve_under(self.job_dir(job_id), "events.jsonl")
 
     def _cache_file_path(self, source_capture_id: str, relative_path: str) -> Path:
         safe_capture = validate_relative_path(source_capture_id.replace("/", "_"))
-        return safe_resolve_under(self.cache_dir / safe_capture, relative_path)
+        rel = validate_relative_path(relative_path)
+        return safe_resolve_under(self.cache_dir, f"{safe_capture}/{rel}")
 
     def _file_lock_for(self, key: str) -> threading.Lock:
         with self._lock:
@@ -309,10 +376,8 @@ class JobStore:
             self.events_log_path(job_id).touch(exist_ok=True)
 
             for entry, cached_path in cached_matches:
-                dest = safe_resolve_under(
-                    self.input_dir(job_id, "capture"), entry["relativePath"]
-                )
-                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest = self.safe_input_path(job_id, "capture", entry["relativePath"])
+                _ensure_no_symlink_dirs(jdir, dest.parent)
                 try:
                     dest.hardlink_to(cached_path)
                 except OSError:
@@ -395,22 +460,27 @@ class JobStore:
             if declared["byteCount"] != total_bytes or declared["sha256"] != expected_digest:
                 raise ValueError(f"File metadata mismatch for {key!r}")
 
-            dest = safe_resolve_under(self.input_dir(job_id, role), rel)
-            part_path = dest.with_name(dest.name + ".part")
+            jdir = self.job_dir(job_id)
+            dest = self.safe_input_path(job_id, role, rel)
+            part_rel = f"{rel}.part"
+            part_path = self.safe_input_path(job_id, role, part_rel)
             if dest.is_symlink() or part_path.is_symlink():
                 raise ValueError(f"Symlink target not allowed for {rel!r}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_no_symlink_dirs(jdir, dest.parent)
             already_accepted = key in rec.accepted_files
             src_capture_id = rec.submission["sourceCaptureId"]
 
         file_lock = self._file_lock_for(f"{job_id}:{key}")
         with file_lock:
+            dest = self.safe_input_path(job_id, role, rel)
+            part_path = self.safe_input_path(job_id, role, part_rel)
             if dest.is_symlink() or part_path.is_symlink():
                 raise ValueError(f"Symlink target not allowed for {rel!r}")
 
             # Handle idempotent retry of an already completed file; reject mismatched bytes.
             if already_accepted and dest.is_file():
-                with dest.open("rb") as handle:
+                fd = _open_regular_nofollow(dest, os.O_RDONLY)
+                with os.fdopen(fd, "rb") as handle:
                     handle.seek(offset)
                     existing_slice = handle.read(len(data))
                 if existing_slice != data:
@@ -425,7 +495,7 @@ class JobStore:
                     "sha256Verified": True,
                 }
 
-            current_size = part_path.stat().st_size if part_path.exists() else 0
+            current_size = os.lstat(part_path).st_size if part_path.exists() else 0
             if offset > current_size:
                 raise ValueError(
                     f"Chunk offset {offset} leaves a hole after {current_size} received bytes for {rel!r}"
@@ -434,7 +504,8 @@ class JobStore:
             if offset < current_size:
                 overlap_len = min(len(data), current_size - offset)
                 if overlap_len > 0:
-                    with part_path.open("rb") as handle:
+                    fd = _open_regular_nofollow(part_path, os.O_RDONLY)
+                    with os.fdopen(fd, "rb") as handle:
                         handle.seek(offset)
                         existing = handle.read(overlap_len)
                     if existing != data[:overlap_len]:
@@ -449,14 +520,15 @@ class JobStore:
 
             if tail:
                 self._check_storage_capacity(len(tail), check_job_quota=False)
-                mode = "r+b" if part_path.exists() else "wb"
-                with part_path.open(mode) as handle:
+                fd = _open_regular_nofollow(part_path, os.O_RDWR | os.O_CREAT, 0o644)
+                with os.fdopen(fd, "r+b") as handle:
                     handle.seek(write_offset)
                     handle.write(tail)
             elif total_bytes == 0 and offset == 0 and not part_path.exists():
-                part_path.write_bytes(b"")
+                fd = _open_regular_nofollow(part_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                os.close(fd)
 
-            received_bytes = part_path.stat().st_size if part_path.exists() else 0
+            received_bytes = os.lstat(part_path).st_size if part_path.exists() else 0
 
             sha_verified = False
             complete = False
@@ -465,7 +537,7 @@ class JobStore:
                     raise ValueError(
                         f"Incomplete file {rel!r}: expected {total_bytes} bytes, received {received_bytes}"
                     )
-                actual_digest = sha256_file(part_path)
+                actual_digest = _sha256_regular_nofollow(part_path)
                 if actual_digest != expected_digest:
                     part_path.unlink(missing_ok=True)
                     raise ValueError(
@@ -477,6 +549,10 @@ class JobStore:
                     except ValueError:
                         part_path.unlink(missing_ok=True)
                         raise
+                dest = self.safe_input_path(job_id, role, rel)
+                part_path = self.safe_input_path(job_id, role, part_rel)
+                if dest.is_symlink() or part_path.is_symlink():
+                    raise ValueError(f"Symlink target not allowed for {rel!r}")
                 part_path.replace(dest)
                 sha_verified = True
                 complete = True
@@ -484,7 +560,7 @@ class JobStore:
                 # Populate capture cache so subsequent stages (e.g. train/refine) skip re-upload.
                 if role == "capture":
                     cached_path = self._cache_file_path(src_capture_id, rel)
-                    cached_path.parent.mkdir(parents=True, exist_ok=True)
+                    _ensure_no_symlink_dirs(self.cache_dir, cached_path.parent)
                     if not cached_path.exists() and not cached_path.is_symlink():
                         try:
                             cached_path.hardlink_to(dest)

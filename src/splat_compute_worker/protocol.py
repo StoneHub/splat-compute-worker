@@ -54,6 +54,47 @@ VALID_EVENT_KINDS = frozenset(
 )
 
 
+_SECRET_PATTERNS = (
+    (re.compile(r"(colab-runtime-proxy-token=)[^\s&\"']+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(Bearer\s+)\S+", re.IGNORECASE), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"\b((?:access_token|refresh_token|id_token|auth_token|token)\s*=\s*)[^&\s\"']+",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r'("(?:access_token|refresh_token|id_token|auth_token|token)"\s*:\s*")[^"]+"',
+            re.IGNORECASE,
+        ),
+        r'\1[REDACTED]"',
+    ),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Strip proxy/auth/OAuth tokens from CLI/error output before it reaches events, status, or logs."""
+    result = str(text)
+    for pat, repl in _SECRET_PATTERNS:
+        result = pat.sub(repl, result)
+    return result
+
+
+def redact_secrets_in_obj(value: Any) -> Any:
+    """Recursively redact secrets in strings nested inside dicts/lists."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {k: redact_secrets_in_obj(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_secrets_in_obj(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_secrets_in_obj(v) for v in value)
+    return value
+
+
 def utc_now_iso() -> str:
     """Return an ISO-8601 UTC timestamp with Z suffix."""
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -71,10 +112,44 @@ def validate_relative_path(relative_path: str) -> str:
     return normalized
 
 
-def safe_resolve_under(root: Path, relative_path: str) -> Path:
-    """Resolve `relative_path` strictly inside `root` while rejecting any symlink component."""
+def _reject_symlink_chain(base: Path, target: Path, label: str) -> None:
+    """Ensure `base` and every relative path component down to `target` is NOT a symlink."""
+    if base.is_symlink():
+        raise ValueError(f"Symlink path component not allowed: {label!r}")
+    try:
+        rel = target.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(f"Path escapes trusted root directory: {label!r}") from exc
+    cursor = base
+    for segment in rel.parts:
+        cursor = cursor / segment
+        if cursor.is_symlink():
+            raise ValueError(f"Symlink path component not allowed: {label!r}")
+
+
+def safe_resolve_under(
+    root: Path, relative_path: str, *, trusted_root: Path | None = None
+) -> Path:
+    """Resolve `relative_path` strictly inside `root` while rejecting any symlink component.
+
+    When `trusted_root` is provided, every component from `trusted_root` through `root`
+    (for example `inputs` and `inputs/<role>`) is also verified not to be a symlink
+    before resolving `root`.
+    """
     normalized = validate_relative_path(relative_path)
+    if trusted_root is not None:
+        _reject_symlink_chain(trusted_root, root, relative_path)
+    elif root.is_symlink():
+        raise ValueError(f"Symlink root directory not allowed: {root!r}")
+
     root_resolved = root.resolve()
+    if trusted_root is not None:
+        trusted_resolved = trusted_root.resolve()
+        try:
+            root_resolved.relative_to(trusted_resolved)
+        except ValueError as exc:
+            raise ValueError(f"Root directory escapes trusted root: {root!r}") from exc
+
     cursor = root_resolved
     for segment in normalized.split("/"):
         if not segment:
@@ -113,7 +188,9 @@ def validate_sha256_hex(value: str) -> str:
     return lowered
 
 
-def validate_file_manifest(entry: dict[str, Any]) -> dict[str, Any]:
+def validate_file_manifest(
+    entry: dict[str, Any], *, strict_byte_count: bool = False
+) -> dict[str, Any]:
     if not isinstance(entry, dict):
         raise ValueError("Each file manifest entry must be an object")
     role = str(entry.get("role", "")).strip()
@@ -121,9 +198,22 @@ def validate_file_manifest(entry: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Unsupported file role: {role!r}")
     relative_path = validate_relative_path(str(entry.get("relativePath", "")))
     raw_bytes = entry.get("byteCount", -1)
-    if isinstance(raw_bytes, bool) or not isinstance(raw_bytes, int):
-        raise ValueError(f"byteCount must be an integer for {relative_path!r}")
-    byte_count = int(raw_bytes)
+    if strict_byte_count:
+        if isinstance(raw_bytes, bool) or not isinstance(raw_bytes, int):
+            raise ValueError(f"byteCount must be an integer for {relative_path!r}")
+        byte_count = int(raw_bytes)
+    else:
+        if isinstance(raw_bytes, bool) or isinstance(raw_bytes, float):
+            raise ValueError(f"byteCount must be an integer for {relative_path!r}")
+        if isinstance(raw_bytes, int):
+            byte_count = int(raw_bytes)
+        elif isinstance(raw_bytes, str):
+            stripped = raw_bytes.strip()
+            if not stripped or not re.fullmatch(r"[+-]?[0-9]+", stripped):
+                raise ValueError(f"byteCount must be an integer for {relative_path!r}")
+            byte_count = int(stripped)
+        else:
+            raise ValueError(f"byteCount must be an integer for {relative_path!r}")
     if byte_count < 0:
         raise ValueError(f"byteCount must be >= 0 for {relative_path!r}")
     digest = validate_sha256_hex(str(entry.get("sha256", "")))
@@ -203,12 +293,28 @@ def _validate_surface_constraint(raw: Any, idx: int) -> dict[str, Any]:
     }
 
 
+_CAMERA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
 def _validate_target_camera(raw: Any, idx: int) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"targetCameras[{idx}] must be an object")
-    cam_id = str(raw.get("id", "")).strip()
-    if not cam_id:
+    raw_id = raw.get("id")
+    if not isinstance(raw_id, str):
         raise ValueError(f"targetCameras[{idx}].id must be a non-empty string")
+    cam_id = raw_id.strip()
+    if (
+        not cam_id
+        or len(cam_id) > 64
+        or ".." in cam_id
+        or "/" in cam_id
+        or "\\" in cam_id
+        or "\x00" in cam_id
+        or not _CAMERA_ID_RE.match(cam_id)
+    ):
+        raise ValueError(
+            f"targetCameras[{idx}].id {raw_id!r} must be a 1-64 char canonical identifier ([A-Za-z0-9][A-Za-z0-9._-]*)"
+        )
     w2c = validate_rigid_w2c_matrix(raw.get("worldToCamera"))
     width = _require_bounded_int(raw.get("width"), f"targetCameras[{idx}].width", min_value=1, max_value=16384)
     height = _require_bounded_int(raw.get("height"), f"targetCameras[{idx}].height", min_value=1, max_value=16384)
@@ -391,7 +497,10 @@ def validate_job_submission(
     raw_files = payload.get("files")
     if not isinstance(raw_files, list):
         raise ValueError("files must be a list of file manifests")
-    files = [validate_file_manifest(item) for item in raw_files]
+    files = [
+        validate_file_manifest(item, strict_byte_count=(stage == "refine"))
+        for item in raw_files
+    ]
 
     # Enforce canonical unique manifest keys across all roles.
     seen_keys: set[tuple[str, str]] = set()

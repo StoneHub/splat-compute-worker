@@ -174,7 +174,9 @@ When `"stage": "refine"`, `files` MUST declare exactly 1 `.ply` entry with `"rol
     "targetCameras": []
   },
   "files": [
-    { "role": "splat", "relativePath": "parent.ply", "byteCount": 1048576, "sha256": "..." }
+    { "role": "splat", "relativePath": "parent.ply", "byteCount": 1048576, "sha256": "..." },
+    { "role": "capture", "relativePath": "selected_00001.jpg", "byteCount": 412890, "sha256": "..." },
+    { "role": "reconstruction", "relativePath": "reconstruction-bundle.tar", "byteCount": 262144, "sha256": "..." }
   ]
 }
 ```

@@ -30,7 +30,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .protocol import PROTOCOL_VERSION, VALID_STAGES, sha256_file, utc_now_iso
+from .protocol import (
+    PROTOCOL_VERSION,
+    VALID_STAGES,
+    redact_secrets,
+    redact_secrets_in_obj,
+    sha256_file,
+    utc_now_iso,
+)
 from .refine import REFINE_MODEL_REGISTRY, descriptors_for_models, parse_env_refine_models
 from .runners import JobRunner
 from .store import JobRecord, JobStore
@@ -40,6 +47,7 @@ CommandRunner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
 DEFAULT_COLAB_UPLOAD_PART_BYTES = 24 * 1024 * 1024  # 24 MiB
 DEFAULT_TOKEN_PATH = Path.home() / ".config" / "splats-colab-bridge" / "token"
 DEFAULT_STATUS_CACHE_TTL_SECONDS = 30.0
+COLAB_SUPPORTED_REFINE_MODELS = frozenset({"difix_ref"})
 
 GPU_HOURLY_RATES_ESTIMATE = {
     "T4": 1.32,
@@ -49,36 +57,10 @@ GPU_HOURLY_RATES_ESTIMATE = {
     "H100": 15.00,
 }
 
-_SECRET_PATTERNS = (
-    (re.compile(r"(colab-runtime-proxy-token=)[^\s&\"']+", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"(Bearer\s+)\S+", re.IGNORECASE), r"\1[REDACTED]"),
-    (
-        re.compile(
-            r"\b((?:access_token|refresh_token|id_token|auth_token|token)\s*=\s*)[^&\s\"']+",
-            re.IGNORECASE,
-        ),
-        r"\1[REDACTED]",
-    ),
-    (
-        re.compile(
-            r'("(?:access_token|refresh_token|id_token|auth_token|token)"\s*:\s*")[^"]+"',
-            re.IGNORECASE,
-        ),
-        r'\1[REDACTED]"',
-    ),
-)
-
 _BALANCE_RE = re.compile(r"Current\s+balance:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 _RATE_RE = re.compile(r"Usage\s+rate:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*h(?:r|our)?", re.IGNORECASE)
 _ACTIVE_RE = re.compile(r"Active\s+(?:assignments|sessions):\s*([0-9]+)", re.IGNORECASE)
 _VERSION_RE = re.compile(r"(?:Version:\s*)?([0-9]+\.[0-9]+(?:\.[0-9A-Za-z.-]+)?)", re.IGNORECASE)
-
-
-def redact_secrets(text: str) -> str:
-    """Strip proxy/auth/OAuth tokens from CLI output before it reaches events or logs."""
-    for pat, repl in _SECRET_PATTERNS:
-        text = pat.sub(repl, text)
-    return text
 
 
 def resolve_colab_binary(binary: str = "colab") -> str | None:
@@ -373,7 +355,11 @@ class ColabBridgeRunner(JobRunner):
             if self.config.enabled_refine_models is not None
             else parse_env_refine_models()
         )
-        return [m for m in raw if m in REFINE_MODEL_REGISTRY and m != "mock"]
+        return [
+            m
+            for m in raw
+            if m in COLAB_SUPPORTED_REFINE_MODELS and m in REFINE_MODEL_REGISTRY
+        ]
 
     def health_metadata(self) -> dict[str, Any]:
         available = resolve_colab_binary(self.config.colab_binary) is not None
@@ -516,12 +502,12 @@ class ColabBridgeRunner(JobRunner):
             try:
                 proc = self._colab("stop", "-s", session, timeout=60, check=False)
             except (subprocess.TimeoutExpired, OSError) as exc:
-                last_err = str(exc)
+                last_err = redact_secrets(str(exc))
                 continue
             if proc.returncode == 0:
                 self._remove_owned_session(session)
                 return True
-            last_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            last_err = redact_secrets((proc.stderr or proc.stdout or f"exit {proc.returncode}").strip())
 
         with self._session_lock:
             still_provisioning = session in self._provisioning_sessions
@@ -567,6 +553,13 @@ class ColabBridgeRunner(JobRunner):
         stage = rec.submission.get("stage")
         if stage not in VALID_STAGES:
             raise ValueError(f"Unsupported job stage for Colab bridge: {stage!r}")
+        if stage == "refine":
+            model_id = str((rec.submission.get("refineConfig") or {}).get("model", "")).strip()
+            if model_id not in COLAB_SUPPORTED_REFINE_MODELS:
+                raise RuntimeError(
+                    f"Refine model {model_id!r} is not implemented on Colab runtime "
+                    f"(supported: {sorted(COLAB_SUPPORTED_REFINE_MODELS)})"
+                )
         job_id = rec.job_id
         session = self._session_name(job_id)
         rate = GPU_HOURLY_RATES_ESTIMATE.get(self.config.gpu, 2.73)
@@ -574,6 +567,8 @@ class ColabBridgeRunner(JobRunner):
 
         # Persist ownership BEFORE calling `colab new` so crashes mid-provision remain recoverable.
         self._record_owned_session(session, job_id)
+        pending_terminal: tuple[str, str, dict[str, Any], dict[str, Any]] | None = None
+        pending_cancel_msg: str | None = None
 
         try:
             self.store.append_event(
@@ -598,13 +593,13 @@ class ColabBridgeRunner(JobRunner):
                 with self._session_lock:
                     self._provisioning_sessions.discard(session)
             if cancel_ev.is_set():
-                self._emit_cancelled(job_id, "Cancelled during Colab provisioning")
+                pending_cancel_msg = "Cancelled during Colab provisioning"
                 return
 
             # Package local inputs into a tar and upload in verified 24 MiB chunks.
             self._upload_job_payload(rec, session, cancel_ev)
             if cancel_ev.is_set():
-                self._emit_cancelled(job_id, "Cancelled during Colab upload")
+                pending_cancel_msg = "Cancelled during Colab upload"
                 return
 
             # Start detached remote worker script so polling never re-runs the job.
@@ -625,9 +620,12 @@ class ColabBridgeRunner(JobRunner):
                 nonlocal poll_failures
                 poll_failures += 1
                 if poll_failures > self.config.max_poll_timeouts:
-                    raise RuntimeError(err_msg)
+                    raise RuntimeError(redact_secrets(err_msg))
                 if warn_detail:
-                    self.store.append_event(job_id, {"kind": "warning", "phase": "running", "detail": warn_detail})
+                    self.store.append_event(
+                        job_id,
+                        {"kind": "warning", "phase": "running", "detail": redact_secrets(warn_detail)},
+                    )
 
             while not cancel_ev.is_set():
                 time.sleep(self.config.poll_interval_seconds)
@@ -662,8 +660,9 @@ class ColabBridgeRunner(JobRunner):
                     continue
                 poll_failures = 0
 
-                for ev in payload.get("events", []):
+                for raw_ev in payload.get("events", []):
                     seen_remote_lines += 1
+                    ev = redact_secrets_in_obj(raw_ev)
                     gpu = dict(ev.get("gpu") or {})
                     gpu.setdefault("providerName", "Google Colab")
                     gpu.setdefault("deviceName", f"NVIDIA {self.config.gpu}")
@@ -686,10 +685,12 @@ class ColabBridgeRunner(JobRunner):
                         final_state = "succeeded" if kind == "finished" else kind
                         rec_after = self.store.get_job(job_id) if kind == "finished" else None
                         arts = list(rec_after.artifacts) if rec_after else []
-                        msg = ev.get("detail") or f"Colab job {final_state}"
+                        msg = redact_secrets(str(ev.get("detail") or f"Colab job {final_state}"))
                         res = {"status": final_state, "message": msg, "artifacts": arts}
+                        ev["detail"] = msg
                         ev["result"] = res
-                        self.store.finish_job(job_id, final_state, message=msg, result=res, event_payload=ev)
+                        pending_terminal = (final_state, msg, res, ev)
+                        break
                     else:
                         self.store.append_event(job_id, ev)
 
@@ -705,10 +706,52 @@ class ColabBridgeRunner(JobRunner):
                     )
 
             if cancel_ev.is_set() and final_state is None:
-                self._emit_cancelled(job_id, "Colab job cancelled and VM stopped")
+                pending_cancel_msg = "Colab job cancelled and VM stopped"
         finally:
-            # Always stop the owned Colab VM and retain ownership if stop fails.
-            self.stop_session(session)
+            # Always stop the owned Colab VM; emit explicit warning & retain unresolved ownership if stop fails.
+            stopped = False
+            stop_exc_msg = ""
+            try:
+                stopped = self.stop_session(session)
+            except Exception as stop_exc:
+                stop_exc_msg = redact_secrets(str(stop_exc))
+                self._mark_session_unresolved(session, stop_exc_msg or "colab stop failed")
+
+            if not stopped:
+                sessions = load_owned_sessions(self.store.data_dir)
+                entry = sessions.get(session) or {}
+                err_detail = redact_secrets(
+                    str(entry.get("lastStopError") or stop_exc_msg or "colab stop failed")
+                )
+                warn_detail = (
+                    f"Failed to confirm stop for Colab session {session!r} ({err_detail}). "
+                    f"Session retained as unresolved in owned_sessions.json; "
+                    f"verify/stop manually with: colab stop -s {session}"
+                )
+                self._log_job_event(
+                    "colab_stop_failed",
+                    job_id,
+                    session=session,
+                    unresolved=True,
+                    error=err_detail,
+                )
+                self.store.append_event(
+                    job_id,
+                    {
+                        "kind": "warning",
+                        "phase": "exporting",
+                        "subphase": "colab:stop_failed",
+                        "detail": warn_detail,
+                    },
+                )
+
+            if pending_terminal is not None:
+                t_state, t_msg, t_res, t_ev = pending_terminal
+                self.store.finish_job(
+                    job_id, t_state, message=t_msg, result=t_res, event_payload=t_ev
+                )
+            elif pending_cancel_msg is not None:
+                self._emit_cancelled(job_id, pending_cancel_msg)
 
     def _colab_exec_retry(
         self,

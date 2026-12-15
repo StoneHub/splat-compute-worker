@@ -25,6 +25,8 @@ from splat_compute_worker.protocol import (
     validate_job_submission,
 )
 from splat_compute_worker.refine import (
+    DIFIX_REF_HF_REVISION,
+    DifixRefEnhancer,
     build_fill_angles_trajectories,
     build_repair_candidate_cameras,
     camera_center_from_w2c,
@@ -36,13 +38,21 @@ from splat_compute_worker.refine import (
     point_in_surface_obb,
     quat_slerp_xyzw,
     quat_xyzw_to_matrix,
+    resolve_difix_ref_revision,
     run_with_oom_resolution_backoff,
+    should_use_real_view,
     split_holdout_indices,
     validate_rigid_w2c_matrix,
     validate_splat_ply_file,
     w2c_from_rotation_and_center,
 )
-from splat_compute_worker.runners import LocalCUDARunner, MockRunner
+from splat_compute_worker.runners import (
+    JobRunner,
+    LocalCUDARunner,
+    MockRunner,
+    _camera_intrinsics,
+    _undistort_colmap_to_pinhole,
+)
 from splat_compute_worker.server import SplatComputeHTTPServer
 from splat_compute_worker.store import JobStore, StorageQuotaError
 
@@ -213,7 +223,7 @@ def test_legacy_submission_normalization_has_no_refine_config():
 
 
 def test_health_only_advertises_enabled_refine_models(tmp_path: Path, monkeypatch):
-    from splat_compute_worker import colab_bridge
+    from splat_compute_worker import colab_bridge, runners
 
     monkeypatch.delenv("SPLAT_REFINE_MODELS", raising=False)
     monkeypatch.delenv("SPLAT_ENABLE_DIFIX_REF", raising=False)
@@ -225,6 +235,14 @@ def test_health_only_advertises_enabled_refine_models(tmp_path: Path, monkeypatc
     assert h_cuda["capabilities"]["refine"] == []
     assert h_cuda["refineModels"] == []
 
+    # Without installed runtime deps, even explicitly opted-in CUDA models MUST NOT be advertised.
+    monkeypatch.setattr(runners, "is_cuda_enhancer_installed", lambda _m: False)
+    cuda_uninstalled = LocalCUDARunner(store, enabled_refine_models=("difix_ref", "genfusion"))
+    assert cuda_uninstalled.health_metadata()["capabilities"]["refine"] == []
+    assert cuda_uninstalled.health_metadata()["refineModels"] == []
+
+    # Only models that are both opted-in AND actually installed in runtime are advertised.
+    monkeypatch.setattr(runners, "is_cuda_enhancer_installed", lambda m: m in ("difix_ref", "genfusion"))
     cuda_opt_in = LocalCUDARunner(store, enabled_refine_models=("difix_ref", "genfusion"))
     h_opt = cuda_opt_in.health_metadata()
     assert h_opt["capabilities"]["refine"] == ["difix_ref", "genfusion"]
@@ -239,7 +257,7 @@ def test_health_only_advertises_enabled_refine_models(tmp_path: Path, monkeypatc
     assert h_mock["capabilities"]["refine"] == ["mock"]
     assert [m["id"] for m in h_mock["refineModels"]] == ["mock"]
 
-    # ColabBridgeRunner advertises [] when CLI missing or not opted in, and opt-in models when CLI present.
+    # ColabBridgeRunner advertises [] when CLI missing or not opted in, and ONLY difix_ref (never unimplemented genfusion).
     monkeypatch.setattr(colab_bridge, "resolve_colab_binary", lambda b="colab": None)
     cb_missing = ColabBridgeRunner(store, config=ColabBridgeConfig(enabled_refine_models=("difix_ref",)))
     assert cb_missing.health_metadata()["capabilities"]["refine"] == []
@@ -247,8 +265,11 @@ def test_health_only_advertises_enabled_refine_models(tmp_path: Path, monkeypatc
     monkeypatch.setattr(colab_bridge, "resolve_colab_binary", lambda b="colab": "/usr/local/bin/colab")
     cb_default = ColabBridgeRunner(store)
     assert cb_default.health_metadata()["capabilities"]["refine"] == []
-    cb_opted = ColabBridgeRunner(store, config=ColabBridgeConfig(enabled_refine_models=("difix_ref",)))
+    cb_opted = ColabBridgeRunner(
+        store, config=ColabBridgeConfig(enabled_refine_models=("difix_ref", "genfusion"))
+    )
     assert cb_opted.health_metadata()["capabilities"]["refine"] == ["difix_ref"]
+    assert [m["id"] for m in cb_opted.health_metadata()["refineModels"]] == ["difix_ref"]
     assert cb_opted.health_metadata()["refineModels"][0]["license"] == "non-commercial"
 
 
@@ -1144,4 +1165,783 @@ def test_http_507_on_low_disk_space_and_fill_angles_flat_matrix(refine_server, m
     )
     assert status_507 == 507
     assert json.loads(err_body)["error"] == "insufficientStorage"
+
+
+# ---------------------------------------------------------------------------
+# 7. Astra Round 1 Security, Validation, GPU Residency, Undistortion, P1/P2 Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_camera_id_sanitization_and_sequential_filenames(tmp_path: Path):
+    ply = _make_valid_ply_bytes(4)
+    splat_file = {"role": "splat", "relativePath": "parent.ply", "byteCount": len(ply), "sha256": sha256_bytes(ply)}
+
+    for bad_id in ("../../escape", "a/b", r"a\b", "..", ".hidden", "x" * 65, "", "bad id!"):
+        with pytest.raises(ValueError, match=r"targetCameras\[0\]\.id"):
+            validate_job_submission(
+                {
+                    "stage": "refine",
+                    "attemptId": "a1",
+                    "sourceCaptureId": "c1",
+                    "files": [splat_file],
+                    "refineConfig": {
+                        "mode": "fill_angles",
+                        "model": "mock",
+                        "targetCameras": [
+                            _make_target_pin(bad_id),
+                            _make_target_pin("p2"),
+                            _make_target_pin("p3"),
+                        ],
+                    },
+                },
+                allowed_refine_models=("mock",),
+            )
+
+    # Verify neither runners.py nor remote_payload.py ever interpolates camera id into render/enhanced file paths.
+    runners_src = (Path(__file__).resolve().parent.parent / "src/splat_compute_worker/runners.py").read_text(encoding="utf-8")
+    payload_src = (Path(__file__).resolve().parent.parent / "src/splat_compute_worker/remote_payload.py").read_text(encoding="utf-8")
+    for src in (runners_src, payload_src):
+        assert 'f"{cand[\'id\']}.png"' not in src
+        assert 'f"{cand[\'id\']}_alpha.npy"' not in src
+        assert 'f"{item[\'id\']}.png"' not in src
+        assert "render_{cand_idx:04d}.png" in src
+        assert "render_{cand_idx:04d}_alpha.npy" in src
+        assert "enhanced_{cand_idx:04d}.png" in src
+
+
+def test_store_rejects_role_root_and_part_symlinks(tmp_path: Path):
+    import shutil
+
+    store = JobStore(tmp_path / "role-sym-store")
+    ply = _make_valid_ply_bytes(4)
+    ply_sha = sha256_bytes(ply)
+    rec, _ = store.create_or_get_job(
+        {
+            "jobId": "role-sym-job",
+            "stage": "refine",
+            "attemptId": "a1",
+            "sourceCaptureId": "c1",
+            "refineConfig": {"mode": "repair_artifacts", "model": "mock"},
+            "files": [
+                {"role": "splat", "relativePath": "scene.ply", "byteCount": len(ply), "sha256": ply_sha}
+            ],
+        }
+    )
+
+    outside = tmp_path / "outside_tmp"
+    outside.mkdir()
+
+    # Case 1: Replace inputs/splat itself with a symlink to an external directory -> MUST be rejected!
+    splat_root = store.job_dir(rec.job_id) / "inputs" / "splat"
+    shutil.rmtree(splat_root)
+    splat_root.symlink_to(outside)
+
+    with pytest.raises(ValueError, match="Symlink"):
+        store.receive_file_chunk(
+            job_id=rec.job_id,
+            role="splat",
+            relative_path="scene.ply",
+            offset=0,
+            total_bytes=len(ply),
+            expected_sha256=ply_sha,
+            is_final=True,
+            data=ply,
+        )
+    assert list(outside.iterdir()) == []
+
+    # Case 1b: Replace inputs/splat itself with a symlink to /tmp -> MUST be rejected!
+    splat_root.unlink()
+    splat_root.symlink_to(Path("/tmp"))
+    with pytest.raises(ValueError, match="Symlink"):
+        store.receive_file_chunk(
+            job_id=rec.job_id,
+            role="splat",
+            relative_path="scene.ply",
+            offset=0,
+            total_bytes=len(ply),
+            expected_sha256=ply_sha,
+            is_final=True,
+            data=ply,
+        )
+
+    # Case 2: Replace `inputs` itself with a symlink -> MUST be rejected!
+    inputs_root = store.job_dir(rec.job_id) / "inputs"
+    shutil.rmtree(inputs_root)
+    inputs_root.symlink_to(outside)
+    with pytest.raises(ValueError, match="Symlink"):
+        store.receive_file_chunk(
+            job_id=rec.job_id,
+            role="splat",
+            relative_path="scene.ply",
+            offset=0,
+            total_bytes=len(ply),
+            expected_sha256=ply_sha,
+            is_final=True,
+            data=ply,
+        )
+    assert list(outside.iterdir()) == []
+
+    # Case 3: Restore normal inputs/splat and plant a symlink at `scene.ply.part` -> MUST be rejected!
+    inputs_root.unlink()
+    (inputs_root / "splat").mkdir(parents=True)
+    outside_target = outside / "victim.txt"
+    outside_target.write_bytes(b"untouched")
+    (inputs_root / "splat" / "scene.ply.part").symlink_to(outside_target)
+    with pytest.raises(ValueError, match="Symlink"):
+        store.receive_file_chunk(
+            job_id=rec.job_id,
+            role="splat",
+            relative_path="scene.ply",
+            offset=0,
+            total_bytes=len(ply),
+            expected_sha256=ply_sha,
+            is_final=True,
+            data=ply,
+        )
+    assert outside_target.read_bytes() == b"untouched"
+
+
+def test_unified_strict_ply_validation_astra_regressions(tmp_path: Path):
+    def _validate_both(p: Path):
+        info1 = validate_splat_ply_file(p)
+        info2 = remote_payload._validate_splat_ply_file(p)
+        return info1, info2
+
+    def _assert_both_reject(p: Path, pattern: str):
+        with pytest.raises(ValueError, match=pattern):
+            validate_splat_ply_file(p)
+        with pytest.raises(ValueError, match=pattern):
+            remote_payload._validate_splat_ply_file(p)
+
+    # Astra Case 1: NaN position at vertex index 1 of 32,768 -> MUST be rejected by BOTH validators!
+    n_verts = 32_768
+    hdr_32k = (
+        "ply\nformat binary_little_endian 1.0\n"
+        f"element vertex {n_verts}\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
+    good_row = struct.pack("<14f", 1.0, 2.0, 3.0, 0.1, 0.2, 0.3, 1.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0)
+    nan_pos_row = struct.pack("<14f", float("nan"), 2.0, 3.0, 0.1, 0.2, 0.3, 1.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0)
+    p_nan_32k = tmp_path / "nan_idx1_of_32768.ply"
+    p_nan_32k.write_bytes(hdr_32k + good_row + nan_pos_row + good_row * (n_verts - 2))
+    _assert_both_reject(p_nan_32k, "non-finite")
+
+    # Astra Case 2: NaN f_rest_0 in a single-vertex SH3 file -> MUST be rejected by BOTH validators!
+    sh3_hdr = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        + "".join(f"property float f_rest_{i}\n" for i in range(45))
+        + "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
+    sh3_vals_bad = [0.0, 0.0, 0.0, 0.1, 0.2, 0.3] + [float("nan")] + [0.0] * 44 + [1.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0]
+    p_nan_sh3 = tmp_path / "nan_f_rest_0_sh3.ply"
+    p_nan_sh3.write_bytes(sh3_hdr + struct.pack("<59f", *sh3_vals_bad))
+    _assert_both_reject(p_nan_sh3, "non-finite")
+
+    # Valid SH3 passes BOTH validators with sh_degree == 3.
+    sh3_vals_ok = [0.0, 0.0, 0.0, 0.1, 0.2, 0.3] + [0.0] * 45 + [1.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0]
+    p_ok_sh3 = tmp_path / "valid_sh3.ply"
+    p_ok_sh3.write_bytes(sh3_hdr + struct.pack("<59f", *sh3_vals_ok))
+    i1, i2 = _validate_both(p_ok_sh3)
+    assert i1.sh_degree == 3 and i2["sh_degree"] == 3
+
+    # Duplicate property name rejected by BOTH.
+    dup_hdr = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+        "property float x\nproperty float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
+    p_dup = tmp_path / "dup_prop.ply"
+    p_dup.write_bytes(dup_hdr + struct.pack("<15f", *([0.0] * 15)))
+    _assert_both_reject(p_dup, "Duplicate PLY property")
+
+    # Non-float32 vertex property rejected by BOTH.
+    dbl_hdr = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+        "property double x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
+    p_dbl = tmp_path / "double_prop.ply"
+    p_dbl.write_bytes(dbl_hdr + struct.pack("<d13f", *([0.0] * 14)))
+    _assert_both_reject(p_dbl, "float/float32")
+
+    # Multiple elements rejected by BOTH.
+    multi_hdr = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "element extra 1\nproperty float foo\n"
+        "end_header\n"
+    ).encode("ascii")
+    p_multi = tmp_path / "multi_elem.ply"
+    p_multi.write_bytes(multi_hdr + struct.pack("<15f", *([0.0] * 15)))
+    _assert_both_reject(p_multi, "Unsupported PLY element")
+
+    # Invalid f_rest_* count (6) and non-contiguous f_rest_* indices rejected by BOTH.
+    bad_cnt_hdr = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        + "".join(f"property float f_rest_{i}\n" for i in range(6))
+        + "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
+    p_bad_cnt = tmp_path / "bad_rest_count.ply"
+    p_bad_cnt.write_bytes(bad_cnt_hdr + struct.pack("<20f", *([0.0] * 20)))
+    _assert_both_reject(p_bad_cnt, r"Unsupported f_rest_\* count")
+
+    non_contig_hdr = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        + "".join(f"property float f_rest_{i}\n" for i in (0, 1, 2, 3, 4, 5, 6, 7, 99))
+        + "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
+    p_non_contig = tmp_path / "non_contig_rest.ply"
+    p_non_contig.write_bytes(non_contig_hdr + struct.pack("<23f", *([0.0] * 23)))
+    _assert_both_reject(p_non_contig, "Non-contiguous")
+
+
+def test_oom_backoff_smaller_active_region_fallback_both_runners():
+    # Both refine.run_with_oom_resolution_backoff and remote_payload._run_with_oom_backoff
+    # must halve down to 512px and then invoke the chunked-camera/smaller-active-region fallback.
+    for backoff_fn in (run_with_oom_resolution_backoff, remote_payload._run_with_oom_backoff):
+        tried: list[int] = []
+        fallback_calls: list[int] = []
+        warned_fallback: list[int] = []
+
+        def _always_oom(res: int) -> str:
+            tried.append(res)
+            raise RuntimeError("CUDA out of memory")
+
+        def _fallback_ok(res: int) -> str:
+            fallback_calls.append(res)
+            return f"fallback@{res}"
+
+        kwargs: dict[str, Any] = {
+            "initial_resolution": 1600,
+            "min_resolution": 512,
+            "fallback_fn": _fallback_ok,
+            "on_fallback": lambda r: warned_fallback.append(r),
+        }
+        if backoff_fn is run_with_oom_resolution_backoff:
+            kwargs["clear_cache"] = lambda: None
+
+        out, final_res = backoff_fn(_always_oom, **kwargs)
+        assert out == "fallback@512"
+        assert final_res == 512
+        assert tried == [1600, 800, 512]
+        assert fallback_calls == [512]
+        assert warned_fallback == [512]
+
+        # If fallback also OOMs, fails cleanly mentioning fallback and never truncating parent splats.
+        with pytest.raises(RuntimeError, match="smaller-active-region/chunked-camera fallback"):
+            backoff_fn(
+                _always_oom,
+                initial_resolution=512,
+                min_resolution=512,
+                fallback_fn=lambda r: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")),
+            )
+
+
+def test_raw_exceptions_and_remote_events_redact_secrets(tmp_path: Path, monkeypatch):
+    # 1. JobRunner._run_wrapper redacts secrets from uncaught execute() exceptions.
+    store = JobStore(tmp_path / "redact-runner")
+    rec, _ = store.create_or_get_job(
+        {
+            "jobId": "redact-job-1",
+            "stage": "train",
+            "attemptId": "att-1",
+            "sourceCaptureId": "cap-1",
+            "files": [],
+        }
+    )
+
+    class ExplodingRunner(JobRunner):
+        provider_name = "test-exploder"
+
+        def execute(self, rec, cancel_ev):
+            raise RuntimeError(
+                "Proxy error https://x.colab/?colab-runtime-proxy-token=SECRET_JWT "
+                "with Authorization: Bearer SECRET_TOKEN"
+            )
+
+    runner = ExplodingRunner(store)
+    runner.start(rec.job_id)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        cur = store.get_job(rec.job_id)
+        if cur and cur.state == "failed":
+            break
+        time.sleep(0.02)
+
+    cur = store.get_job(rec.job_id)
+    assert cur is not None and cur.state == "failed"
+    assert "SECRET_JWT" not in (cur.message or "")
+    assert "SECRET_TOKEN" not in (cur.message or "")
+    assert "[REDACTED]" in (cur.message or "")
+    assert cur.result is not None
+    assert "SECRET_JWT" not in cur.result["message"]
+    assert "SECRET_TOKEN" not in cur.result["message"]
+    events_text = store.events_log_path(rec.job_id).read_text(encoding="utf-8")
+    assert "SECRET_JWT" not in events_text
+    assert "SECRET_TOKEN" not in events_text
+    assert "[REDACTED]" in events_text
+
+    # 2. remote_payload.main() redacts secrets from caught exceptions before emitting failed event.
+    in_dir = tmp_path / "rp_in"
+    out_dir = tmp_path / "rp_out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    monkeypatch.setattr(remote_payload, "INPUT_DIR", in_dir)
+    monkeypatch.setattr(remote_payload, "OUT_DIR", out_dir)
+    monkeypatch.setattr(remote_payload, "EVENTS_PATH", out_dir / "events.jsonl")
+    monkeypatch.setattr(remote_payload, "DONE_PATH", out_dir / "DONE")
+    monkeypatch.setattr(
+        remote_payload,
+        "run_train",
+        lambda _sub: (_ for _ in ()).throw(
+            RuntimeError("Failed https://h/?colab-runtime-proxy-token=SECRET_JWT Bearer SECRET_TOKEN")
+        ),
+    )
+    (in_dir / "submission.json").write_text(json.dumps({"stage": "train"}), encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        remote_payload.main()
+    rp_events = (out_dir / "events.jsonl").read_text(encoding="utf-8")
+    assert "SECRET_JWT" not in rp_events
+    assert "SECRET_TOKEN" not in rp_events
+    assert rp_events.count("[REDACTED]") >= 2
+
+    # 3. ColabBridgeRunner redacts secrets in forwarded remote failed events too.
+    store_cb = JobStore(tmp_path / "redact-cb")
+    rec_cb, _ = store_cb.create_or_get_job(
+        {
+            "jobId": "redact-cb-1",
+            "stage": "train",
+            "attemptId": "att-cb",
+            "sourceCaptureId": "cap-cb",
+            "files": [],
+        }
+    )
+
+    def fake_colab_secret(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        if len(args) > 1 and args[1] == "exec" and "_colab_poll.py" in args[-1]:
+            ev = {
+                "kind": "failed",
+                "phase": "failed",
+                "detail": "Remote error ?colab-runtime-proxy-token=SECRET_JWT Bearer SECRET_TOKEN",
+            }
+            return subprocess.CompletedProcess(
+                args, 0, "SPLAT_POLL_JSON:" + json.dumps({"events": [ev], "finished": True}), ""
+            )
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    cb_runner = ColabBridgeRunner(
+        store_cb,
+        config=ColabBridgeConfig(gpu="L4", poll_interval_seconds=0.01),
+        command_runner=fake_colab_secret,
+    )
+    cb_runner.start(rec_cb.job_id)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        cur_cb = store_cb.get_job(rec_cb.job_id)
+        if cur_cb and cur_cb.state == "failed":
+            break
+        time.sleep(0.02)
+
+    cur_cb = store_cb.get_job(rec_cb.job_id)
+    assert cur_cb is not None and cur_cb.state == "failed"
+    assert "SECRET_JWT" not in (cur_cb.message or "")
+    assert "SECRET_TOKEN" not in (cur_cb.message or "")
+    cb_events = store_cb.events_log_path(rec_cb.job_id).read_text(encoding="utf-8")
+    assert "SECRET_JWT" not in cb_events
+    assert "SECRET_TOKEN" not in cb_events
+    assert "[REDACTED]" in cb_events
+
+
+def test_distorted_cameras_undistorted_to_pinhole_or_rejected(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(remote_payload, "OUT_DIR", tmp_path / "rp_out")
+    monkeypatch.setattr(remote_payload, "EVENTS_PATH", tmp_path / "rp_out" / "events.jsonl")
+
+    class FakeCamera:
+        def __init__(self, model: str, params: list[float]):
+            self.model = model
+            self.params = params
+
+    class FakeImage:
+        def __init__(self, name: str, camera_id: int = 1):
+            self.name = name
+            self.camera_id = camera_id
+
+    class FakeReconstruction:
+        def __init__(self, cams: dict[int, FakeCamera], imgs: dict[int, FakeImage]):
+            self.cameras = cams
+            self.images = imgs
+
+        def num_reg_images(self) -> int:
+            return len(self.images)
+
+    # Strict pinhole intrinsics rejects SIMPLE_RADIAL directly.
+    rad_cam = FakeCamera("SIMPLE_RADIAL", [1000.0, 640.0, 360.0, -0.05])
+    with pytest.raises(ValueError, match="must be undistorted to PINHOLE"):
+        _camera_intrinsics(rad_cam, 1280, 720, strict_pinhole=True)
+    with pytest.raises(ValueError, match="must be undistorted to PINHOLE"):
+        remote_payload._cam_intr_pinhole(rad_cam, 1280, 720)
+
+    # Setup fake capture + sparse dir.
+    images_dir = tmp_path / "capture"
+    sparse_dir = tmp_path / "sparse"
+    images_dir.mkdir()
+    sparse_dir.mkdir()
+    (images_dir / "img_001.jpg").write_bytes(b"fake")
+    (sparse_dir / "cameras.bin").write_bytes(b"fake")
+
+    undistort_called: list[tuple[str, str, str]] = []
+
+    class FakePycolmapOK:
+        def Reconstruction(self, path: str):
+            if "undistorted" in path:
+                return FakeReconstruction(
+                    {1: FakeCamera("PINHOLE", [1000.0, 1000.0, 640.0, 360.0])},
+                    {1: FakeImage("img_001.jpg", 1)},
+                )
+            return FakeReconstruction(
+                {1: FakeCamera("SIMPLE_RADIAL", [1000.0, 640.0, 360.0, -0.05])},
+                {1: FakeImage("img_001.jpg", 1)},
+            )
+
+        def undistort_images(self, out_dir: str, sp_dir: str, im_dir: str):
+            undistort_called.append((out_dir, sp_dir, im_dir))
+            out_p = Path(out_dir)
+            (out_p / "sparse").mkdir(parents=True, exist_ok=True)
+            (out_p / "sparse" / "cameras.bin").write_bytes(b"pinhole")
+            (out_p / "images").mkdir(parents=True, exist_ok=True)
+            (out_p / "images" / "img_001.jpg").write_bytes(b"undistorted")
+
+    # Both runners.py and remote_payload.py undistort SIMPLE_RADIAL -> PINHOLE.
+    m1, d1 = _undistort_colmap_to_pinhole(
+        FakePycolmapOK(), sparse_dir, images_dir, tmp_path / "undistorted_1"
+    )
+    assert str(m1.cameras[1].model) == "PINHOLE"
+    assert d1 == tmp_path / "undistorted_1" / "images"
+
+    m2, d2 = remote_payload._undistort_colmap_to_pinhole(
+        FakePycolmapOK(), sparse_dir, images_dir, tmp_path / "undistorted_2"
+    )
+    assert str(m2.cameras[1].model) == "PINHOLE"
+    assert d2 == tmp_path / "undistorted_2" / "images"
+    assert len(undistort_called) == 2
+
+    # When undistort_images fails or is unavailable, BOTH fail clearly instead of treating distorted cameras as pinhole.
+    class FakePycolmapNoUndistort:
+        def Reconstruction(self, _path: str):
+            return FakeReconstruction(
+                {1: FakeCamera("OPENCV", [1000.0, 1000.0, 640.0, 360.0, -0.1, 0.01, 0.0, 0.0])},
+                {1: FakeImage("img_001.jpg", 1)},
+            )
+
+    with pytest.raises(RuntimeError, match="undistort_images is unavailable"):
+        _undistort_colmap_to_pinhole(
+            FakePycolmapNoUndistort(), sparse_dir, images_dir, tmp_path / "und_fail_1"
+        )
+    with pytest.raises(RuntimeError, match="undistort_images is unavailable"):
+        remote_payload._undistort_colmap_to_pinhole(
+            FakePycolmapNoUndistort(), sparse_dir, images_dir, tmp_path / "und_fail_2"
+        )
+
+
+def test_short_round_bresenham_schedule_uses_enhanced_every_round():
+    # 3 rounds x 50 steps at anchorRealViewWeight=0.7 -> 35 real (70%) and 15 enhanced (30%) in EVERY round!
+    for sched_fn in (should_use_real_view, remote_payload._should_use_real_view):
+        global_step = 0
+        for round_idx in range(3):
+            real_count = 0
+            enh_count = 0
+            for local_step in range(50):
+                if sched_fn(global_step + local_step, 0.7, has_enhanced_views=True):
+                    real_count += 1
+                else:
+                    enh_count += 1
+            global_step += 50
+            assert real_count == 35, f"round {round_idx}: expected 35 real steps, got {real_count}"
+            assert enh_count == 15, f"round {round_idx}: expected 15 enhanced steps, got {enh_count}"
+
+        # Edge cases: weight=0.0 -> all enhanced; weight=1.0 -> all real; no enhanced views -> all real.
+        assert all(not sched_fn(k, 0.0, has_enhanced_views=True) for k in range(20))
+        assert all(sched_fn(k, 1.0, has_enhanced_views=True) for k in range(20))
+        assert all(sched_fn(k, 0.5, has_enhanced_views=False) for k in range(20))
+
+
+def test_colab_stop_failure_emits_warning_and_records_unresolved(tmp_path: Path):
+    from splat_compute_worker.colab_bridge import load_owned_sessions
+
+    store = JobStore(tmp_path / "stop-fail")
+    rec, _ = store.create_or_get_job(
+        {
+            "jobId": "stop-fail-job",
+            "stage": "train",
+            "attemptId": "att-sf",
+            "sourceCaptureId": "cap-sf",
+            "files": [],
+        }
+    )
+    logged: list[dict[str, Any]] = []
+
+    def fake_colab_stop_fails(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        sub = args[1] if len(args) > 1 else ""
+        if sub == "exec" and "_colab_poll.py" in args[-1]:
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                'SPLAT_POLL_JSON:{"events":[{"kind":"finished","phase":"completed","detail":"Done"}],"finished":true}',
+                "",
+            )
+        if sub == "stop":
+            return subprocess.CompletedProcess(args, 1, "", "503 backend unavailable")
+        if sub == "sessions":
+            # Session is still alive on server -> must remain unresolved!
+            sess = next(iter(load_owned_sessions(store.data_dir).keys()), "splat-unknown")
+            return subprocess.CompletedProcess(args, 0, f"Active sessions:\n  {sess} (L4)\n", "")
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    runner = ColabBridgeRunner(
+        store,
+        config=ColabBridgeConfig(gpu="L4", poll_interval_seconds=0.01),
+        command_runner=fake_colab_stop_fails,
+    )
+    runner.log_event = logged.append
+    runner.start(rec.job_id)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        cur = store.get_job(rec.job_id)
+        if cur and cur.state in ("succeeded", "failed", "cancelled"):
+            break
+        time.sleep(0.02)
+
+    cur = store.get_job(rec.job_id)
+    assert cur is not None and cur.state == "succeeded"
+
+    # Explicit warning event emitted BEFORE terminal finished event.
+    events = store.read_events_after(rec.job_id, 0)
+    warn_evs = [e for e in events if e.get("kind") == "warning" and e.get("subphase") == "colab:stop_failed"]
+    assert len(warn_evs) == 1
+    assert "unresolved" in warn_evs[0]["detail"]
+    assert "colab stop -s" in warn_evs[0]["detail"]
+    assert warn_evs[0]["sequence"] < events[-1]["sequence"]
+
+    # Structured log event recorded.
+    assert any(ev.get("event") == "colab_stop_failed" and ev.get("unresolved") is True for ev in logged)
+
+    # owned_sessions.json retains the unresolved session.
+    owned = load_owned_sessions(store.data_dir)
+    assert len(owned) == 1
+    only_entry = next(iter(owned.values()))
+    assert only_entry["state"] == "unresolved"
+    assert only_entry["jobId"] == rec.job_id
+
+
+def test_legacy_numeric_string_byte_count_coercion_vs_strict_refine(tmp_path: Path):
+    store = JobStore(tmp_path / "legacy-coerce")
+    blob = b"hello-world"
+    sha = sha256_bytes(blob)
+
+    # Create legacy train job with integer byteCount, then resubmit with numeric string "11" -> idempotent match!
+    rec1, created1 = store.create_or_get_job(
+        {
+            "jobId": "legacy-coerce-1",
+            "stage": "train",
+            "attemptId": "a1",
+            "sourceCaptureId": "c1",
+            "files": [{"role": "capture", "relativePath": "f.jpg", "byteCount": 11, "sha256": sha}],
+        }
+    )
+    assert created1 is True
+    rec2, created2 = store.create_or_get_job(
+        {
+            "jobId": "legacy-coerce-1",
+            "stage": "train",
+            "attemptId": "a1",
+            "sourceCaptureId": "c1",
+            "files": [{"role": "capture", "relativePath": "f.jpg", "byteCount": "11", "sha256": sha}],
+        }
+    )
+    assert created2 is False and rec2.job_id == rec1.job_id
+
+    # stage='refine' MUST strictly reject string byteCount!
+    ply = _make_valid_ply_bytes(4)
+    with pytest.raises(ValueError, match="byteCount must be an integer"):
+        validate_job_submission(
+            {
+                "stage": "refine",
+                "attemptId": "a1",
+                "sourceCaptureId": "c1",
+                "refineConfig": {"mode": "repair_artifacts", "model": "mock"},
+                "files": [
+                    {
+                        "role": "splat",
+                        "relativePath": "p.ply",
+                        "byteCount": str(len(ply)),
+                        "sha256": sha256_bytes(ply),
+                    }
+                ],
+            }
+        )
+
+
+def test_difix_ref_revision_pin_and_runtime_revalidation(tmp_path: Path, monkeypatch):
+    from splat_compute_worker import runners
+
+    # Default revision is a pinned 40-hex commit SHA.
+    monkeypatch.delenv("SPLAT_DIFIX_REF_REVISION", raising=False)
+    assert len(DIFIX_REF_HF_REVISION) == 40
+    assert all(ch in "0123456789abcdef" for ch in DIFIX_REF_HF_REVISION)
+    assert DifixRefEnhancer().hf_revision == DIFIX_REF_HF_REVISION
+    assert remote_payload.DIFIX_REF_HF_REVISION == DIFIX_REF_HF_REVISION
+
+    # Env override and explicit override work.
+    monkeypatch.setenv("SPLAT_DIFIX_REF_REVISION", "deadbeef" * 5)
+    assert resolve_difix_ref_revision() == "deadbeef" * 5
+    assert DifixRefEnhancer().hf_revision == "deadbeef" * 5
+    assert DifixRefEnhancer(hf_revision="12345678" * 5).hf_revision == "12345678" * 5
+
+    # Verify DifixRefEnhancer.load() forwards pinned revision and enables low_vram slicing when requested.
+    import sys
+    import types
+
+    recorded_load: dict[str, Any] = {"slicing": []}
+
+    class FakePipe:
+        def to(self, dev: str) -> None:
+            recorded_load["device"] = dev
+
+        def enable_attention_slicing(self) -> None:
+            recorded_load["slicing"].append("attention")
+
+        def enable_vae_slicing(self) -> None:
+            recorded_load["slicing"].append("vae_slicing")
+
+        def enable_vae_tiling(self) -> None:
+            recorded_load["slicing"].append("vae_tiling")
+
+        def set_progress_bar_config(self, disable: bool = True) -> None:
+            recorded_load["progress_disabled"] = disable
+
+    class FakeDiffusionPipeline:
+        @staticmethod
+        def from_pretrained(repo_id: str, **kwargs: Any) -> FakePipe:
+            recorded_load["repo_id"] = repo_id
+            recorded_load["kwargs"] = kwargs
+            return FakePipe()
+
+    fake_torch = types.SimpleNamespace(
+        bfloat16="bf16",
+        float16="fp16",
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+    )
+    fake_diffusers = types.SimpleNamespace(DiffusionPipeline=FakeDiffusionPipeline)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+
+    enh = DifixRefEnhancer(hf_revision=DIFIX_REF_HF_REVISION)
+    enh.load(device="cuda", dtype="bfloat16", low_vram=True)
+    assert recorded_load["repo_id"] == "nvidia/difix_ref"
+    assert recorded_load["kwargs"]["revision"] == DIFIX_REF_HF_REVISION
+    assert recorded_load["kwargs"]["trust_remote_code"] is True
+    assert recorded_load["slicing"] == ["attention", "vae_slicing", "vae_tiling"]
+    enh.unload()
+
+    # LocalCUDARunner revalidates enhancer availability at job start.
+    store = JobStore(tmp_path / "reval-cuda")
+    ply = _make_valid_ply_bytes(4)
+    rec, _ = store.create_or_get_job(
+        {
+            "jobId": "reval-1",
+            "stage": "refine",
+            "attemptId": "a1",
+            "sourceCaptureId": "c1",
+            "refineConfig": {"mode": "repair_artifacts", "model": "difix_ref"},
+            "files": [
+                {"role": "splat", "relativePath": "p.ply", "byteCount": len(ply), "sha256": sha256_bytes(ply)},
+                {"role": "capture", "relativePath": "img.jpg", "byteCount": 4, "sha256": sha256_bytes(b"1234")},
+                {"role": "reconstruction", "relativePath": "r.tar", "byteCount": 4, "sha256": sha256_bytes(b"5678")},
+            ],
+        },
+        allowed_refine_models=("difix_ref",),
+    )
+    monkeypatch.setattr(runners, "is_cuda_enhancer_installed", lambda _m: False)
+    cuda_runner = LocalCUDARunner(store, enabled_refine_models=("difix_ref",))
+    with pytest.raises(RuntimeError, match="not available on this CUDA worker"):
+        cuda_runner._run_refine(rec, threading.Event())
+
+    # ColabBridgeRunner rejects unimplemented 'genfusion' BEFORE calling `colab new`.
+    rec_gf, _ = store.create_or_get_job(
+        {
+            "jobId": "reval-gf",
+            "stage": "refine",
+            "attemptId": "a2",
+            "sourceCaptureId": "c2",
+            "refineConfig": {"mode": "repair_artifacts", "model": "genfusion"},
+            "files": [
+                {"role": "splat", "relativePath": "p.ply", "byteCount": len(ply), "sha256": sha256_bytes(ply)},
+                {"role": "capture", "relativePath": "img.jpg", "byteCount": 4, "sha256": sha256_bytes(b"1234")},
+                {"role": "reconstruction", "relativePath": "r.tar", "byteCount": 4, "sha256": sha256_bytes(b"5678")},
+            ],
+        },
+        allowed_refine_models=("genfusion",),
+    )
+    colab_called = {"n": 0}
+    cb_runner = ColabBridgeRunner(
+        store,
+        command_runner=lambda args, timeout: (
+            colab_called.__setitem__("n", colab_called["n"] + 1)
+            or subprocess.CompletedProcess(args, 0, "OK", "")
+        ),
+    )
+    with pytest.raises(RuntimeError, match="not implemented on Colab runtime"):
+        cb_runner.execute(rec_gf, threading.Event())
+    assert colab_called["n"] == 0
+
+
+def test_http_v1_spec_difix_ref_doc_example_matches_validation():
+    import re
+
+    spec_path = Path(__file__).resolve().parent.parent / "docs/http-v1-spec.md"
+    text = spec_path.read_text(encoding="utf-8")
+    section = text.split('#### `stage: "refine"` Submission', 1)[1]
+    match = re.search(r"```json\s*(\{.*?\})\s*```", section, re.DOTALL)
+    assert match is not None, "Expected refine JSON example in docs/http-v1-spec.md"
+    example = json.loads(match.group(1))
+    for f in example["files"]:
+        if f["sha256"] == "...":
+            f["sha256"] = "0" * 64
+    normalized = validate_job_submission(example, allowed_refine_models=("difix_ref",))
+    roles = {f["role"] for f in normalized["files"]}
+    assert roles == {"splat", "capture", "reconstruction"}
+    assert normalized["refineConfig"]["model"] == "difix_ref"
 
