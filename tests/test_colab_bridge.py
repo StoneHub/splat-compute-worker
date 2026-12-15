@@ -905,3 +905,23 @@ def test_damaged_job_manifest_does_not_crash_startup_recovery(tmp_path: Path):
     store = JobStore(data_dir)
     assert store.get_job("bad-job") is None
 
+
+def test_colab_mkdir_exec_retries_cold_kernel_timeout(tmp_path: Path):
+    store = JobStore(tmp_path / "cold-kernel")
+    _make_job(store, "job-cold-kernel")
+    mkdir_calls = {"n": 0}
+
+    def flaky_cold_kernel(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        if len(args) > 1 and args[1] == "exec" and "_colab_mkdir_upload.py" in args[-1]:
+            mkdir_calls["n"] += 1
+            if mkdir_calls["n"] == 1:
+                raise subprocess.TimeoutExpired(cmd=args, timeout=timeout)
+            return subprocess.CompletedProcess(args, 0, "UPLOAD_DIR_OK\n", "")
+        if len(args) > 1 and args[1] == "exec" and "_colab_poll.py" in args[-1]:
+            return subprocess.CompletedProcess(args, 0, _DONE_POLL_STDOUT, "")
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    rec = _run_to_completion(store, "job-cold-kernel", flaky_cold_kernel)
+    assert rec is not None and rec.state == "succeeded"
+    assert mkdir_calls["n"] == 2
+

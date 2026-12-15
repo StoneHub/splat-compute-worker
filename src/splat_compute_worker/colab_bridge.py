@@ -592,7 +592,10 @@ class ColabBridgeRunner(JobRunner):
             # Start detached remote worker script so polling never re-runs the job.
             launch_script = self._write_remote_launcher(rec)
             self._colab("upload", "-s", session, str(launch_script), "/content/run_splat_job.py", timeout=60)
-            self._colab("exec", "-s", session, "--timeout", "120", "-f", str(self._write_start_trigger(job_id)), timeout=150)
+            self._colab_exec_retry(
+                job_id, session, self._write_start_trigger(job_id),
+                remote_timeout=120, local_timeout=150, attempts=2, cancel_ev=cancel_ev,
+            )
 
             # Poll remote events.jsonl and pull preview artifacts incrementally.
             poll_failures = 0
@@ -689,6 +692,43 @@ class ColabBridgeRunner(JobRunner):
             # Always stop the owned Colab VM and retain ownership if stop fails.
             self.stop_session(session)
 
+    def _colab_exec_retry(
+        self,
+        job_id: str,
+        session: str,
+        script_path: Path,
+        *,
+        remote_timeout: int = 30,
+        local_timeout: int = 60,
+        attempts: int = 3,
+        cancel_ev: threading.Event | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run `colab exec -f` with retries for cold-VM Jupyter kernel handshake stalls."""
+        last_exc: Exception | None = None
+        for attempt in range(1, max(1, attempts) + 1):
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise RuntimeError("Cancelled before Colab exec")
+            try:
+                return self._colab(
+                    "exec", "-s", session, "--timeout", str(remote_timeout),
+                    "-f", str(script_path), timeout=local_timeout,
+                )
+            except (subprocess.TimeoutExpired, RuntimeError) as exc:
+                last_exc = exc
+                if attempt >= attempts or (cancel_ev is not None and cancel_ev.is_set()):
+                    raise
+                self.store.append_event(
+                    job_id,
+                    {
+                        "kind": "warning",
+                        "phase": "uploading",
+                        "detail": f"Waiting for Colab runtime kernel to respond (retry {attempt + 1}/{attempts})...",
+                    },
+                )
+                time.sleep(min(3.0, self.config.poll_interval_seconds))
+        assert last_exc is not None
+        raise last_exc
+
     def _upload_job_payload(self, rec: JobRecord, session: str, cancel_ev: threading.Event) -> None:
         job_id = rec.job_id
         # Fresh Colab VMs 500 when uploading into a missing /content/upload; create it first.
@@ -697,7 +737,10 @@ class ColabBridgeRunner(JobRunner):
             'import os\nos.makedirs("/content/upload", exist_ok=True)\nprint("UPLOAD_DIR_OK")\n',
             encoding="utf-8",
         )
-        self._colab("exec", "-s", session, "--timeout", "30", "-f", str(mkdir_script), timeout=60)
+        self._colab_exec_retry(
+            job_id, session, mkdir_script,
+            remote_timeout=30, local_timeout=45, attempts=3, cancel_ev=cancel_ev,
+        )
         with tempfile.TemporaryDirectory(prefix=f"colab-up-{job_id[:8]}-") as tmp:
             tmp_dir = Path(tmp)
             tar_path = tmp_dir / "inputs.tar"
@@ -770,7 +813,10 @@ print("UNPACK_OK")
 """,
                 encoding="utf-8",
             )
-            self._colab("exec", "-s", session, "--timeout", "120", "-f", str(unpack), timeout=150)
+            self._colab_exec_retry(
+                job_id, session, unpack,
+                remote_timeout=120, local_timeout=150, attempts=2, cancel_ev=cancel_ev,
+            )
 
     def _download_remote_artifact(
         self, job_id: str, session: str, remote_art: dict[str, Any]
