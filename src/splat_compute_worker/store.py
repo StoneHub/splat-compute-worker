@@ -11,11 +11,12 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 from .protocol import (
     DEFAULT_CHUNK_SIZE_BYTES,
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    DEFAULT_MAX_SPLAT_FILE_BYTES,
     TERMINAL_STATES,
     safe_resolve_under,
     sha256_file,
@@ -24,9 +25,17 @@ from .protocol import (
     validate_relative_path,
     validate_sha256_hex,
 )
+from .refine import validate_splat_ply_file
 
 DEFAULT_GC_MAX_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_GC_MAX_AGE_DAYS = 7.0
+DEFAULT_MAX_JOB_UPLOAD_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB aggregate upload quota per job
+DEFAULT_MIN_FREE_DISK_BYTES = 64 * 1024 * 1024  # 64 MiB free-space headroom
+_ROLE_FOLDERS: dict[str, str] = {
+    "capture": "capture",
+    "reconstruction": "reconstruction",
+    "splat": "splat",
+}
 _STAGING_FILENAMES = (
     "_colab_mkdir_upload.py",
     "_colab_start_trigger.py",
@@ -37,6 +46,10 @@ _STAGING_FILENAMES = (
 
 class JobConflictError(RuntimeError):
     """Raised when an existing jobId is resubmitted with a different payload."""
+
+
+class StorageQuotaError(ValueError):
+    """Raised when a job or upload exceeds storage quotas or available disk space."""
 
 
 def _parse_iso_timestamp(value: str | None) -> float | None:
@@ -127,15 +140,30 @@ class JobRecord:
 class JobStore:
     """Thread-safe, disk-backed job store supporting resumable uploads and SSE replay."""
 
-    def __init__(self, data_dir: Path, *, recover_interrupted: bool = True) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        recover_interrupted: bool = True,
+        max_splat_file_bytes: int = DEFAULT_MAX_SPLAT_FILE_BYTES,
+        max_job_upload_bytes: int | None = DEFAULT_MAX_JOB_UPLOAD_BYTES,
+        min_free_disk_bytes: int = DEFAULT_MIN_FREE_DISK_BYTES,
+    ) -> None:
         self.data_dir = data_dir.resolve()
         self.jobs_dir = self.data_dir / "jobs"
         self.cache_dir = self.data_dir / "capture-cache"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
+        self.max_splat_file_bytes = max(1, int(max_splat_file_bytes))
+        self.max_job_upload_bytes = (
+            max(1, int(max_job_upload_bytes)) if max_job_upload_bytes is not None else None
+        )
+        self.min_free_disk_bytes = max(0, int(min_free_disk_bytes))
+
         self._lock = threading.RLock()
         self._conditions: dict[str, threading.Condition] = {}
+        self._file_locks: dict[str, threading.Lock] = {}
         self._jobs: dict[str, JobRecord] = {}
         self._load_existing(recover_interrupted=recover_interrupted)
 
@@ -164,7 +192,9 @@ class JobStore:
         return safe_resolve_under(self.jobs_dir, job_id)
 
     def input_dir(self, job_id: str, role: str) -> Path:
-        folder = "capture" if role == "capture" else "reconstruction"
+        folder = _ROLE_FOLDERS.get(role)
+        if folder is None:
+            raise ValueError(f"Unsupported file role: {role!r}")
         return self.job_dir(job_id) / "inputs" / folder
 
     def artifacts_dir(self, job_id: str) -> Path:
@@ -176,6 +206,31 @@ class JobStore:
     def _cache_file_path(self, source_capture_id: str, relative_path: str) -> Path:
         safe_capture = validate_relative_path(source_capture_id.replace("/", "_"))
         return safe_resolve_under(self.cache_dir / safe_capture, relative_path)
+
+    def _file_lock_for(self, key: str) -> threading.Lock:
+        with self._lock:
+            lock = self._file_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._file_locks[key] = lock
+            return lock
+
+    def _check_storage_capacity(self, required_bytes: int, *, check_job_quota: bool = False) -> None:
+        if check_job_quota and self.max_job_upload_bytes is not None and required_bytes > self.max_job_upload_bytes:
+            raise StorageQuotaError(
+                f"Job declared upload size ({required_bytes} bytes) exceeds aggregate quota ({self.max_job_upload_bytes} bytes)"
+            )
+        if required_bytes <= 0:
+            return
+        try:
+            free_bytes = shutil.disk_usage(self.data_dir).free
+        except OSError:
+            return
+        if free_bytes < required_bytes + self.min_free_disk_bytes:
+            raise StorageQuotaError(
+                f"Insufficient free disk space: need {required_bytes} bytes plus {self.min_free_disk_bytes} bytes headroom, "
+                f"only {free_bytes} bytes available"
+            )
 
     def _persist(self, rec: JobRecord) -> None:
         jdir = self.job_dir(rec.job_id)
@@ -195,9 +250,18 @@ class JobStore:
             self._conditions[job_id] = cond
         return cond
 
-    def create_or_get_job(self, raw_payload: dict[str, Any]) -> tuple[JobRecord, bool]:
+    def create_or_get_job(
+        self,
+        raw_payload: dict[str, Any],
+        *,
+        allowed_refine_models: Collection[str] | None = None,
+    ) -> tuple[JobRecord, bool]:
         """Create a job or idempotently return an existing one. Returns (record, created)."""
-        submission = validate_job_submission(raw_payload)
+        submission = validate_job_submission(
+            raw_payload,
+            allowed_refine_models=allowed_refine_models,
+            max_splat_file_bytes=self.max_splat_file_bytes,
+        )
         job_id = submission["jobId"] or str(uuid.uuid4())
         submission["jobId"] = job_id
 
@@ -210,36 +274,51 @@ class JobStore:
                     )
                 return existing, False
 
-            rec = JobRecord(job_id=job_id, submission=submission, state="uploading")
-            jdir = self.job_dir(job_id)
-            (jdir / "inputs" / "capture").mkdir(parents=True, exist_ok=True)
-            (jdir / "inputs" / "reconstruction").mkdir(parents=True, exist_ok=True)
-            self.artifacts_dir(job_id).mkdir(parents=True, exist_ok=True)
-            self.events_log_path(job_id).touch(exist_ok=True)
-
-            # Reuse capture files already cached under sourceCaptureId with matching SHA-256.
+            # Identify reusable cached capture files before checking required free space.
+            cached_matches: list[tuple[dict[str, Any], Path]] = []
+            cached_keys: set[str] = set()
             if submission.get("reuseCachedCapture", True):
                 src_id = submission["sourceCaptureId"]
                 for entry in submission["files"]:
                     if entry["role"] != "capture":
                         continue
                     cached_path = self._cache_file_path(src_id, entry["relativePath"])
-                    if not cached_path.is_file():
+                    if cached_path.is_symlink() or not cached_path.is_file():
                         continue
                     if cached_path.stat().st_size != entry["byteCount"]:
                         continue
                     if sha256_file(cached_path) != entry["sha256"]:
                         continue
-                    dest = safe_resolve_under(
-                        self.input_dir(job_id, "capture"), entry["relativePath"]
-                    )
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        dest.hardlink_to(cached_path)
-                    except OSError:
-                        shutil.copy2(cached_path, dest)
-                    key = f"{entry['role']}:{entry['relativePath']}"
-                    rec.accepted_files[key] = dict(entry)
+                    cached_matches.append((entry, cached_path))
+                    cached_keys.add(f"{entry['role']}:{entry['relativePath']}")
+
+            required_bytes = sum(
+                entry["byteCount"]
+                for entry in submission["files"]
+                if f"{entry['role']}:{entry['relativePath']}" not in cached_keys
+            )
+            self._check_storage_capacity(required_bytes, check_job_quota=True)
+
+            rec = JobRecord(job_id=job_id, submission=submission, state="uploading")
+            jdir = self.job_dir(job_id)
+            (jdir / "inputs" / "capture").mkdir(parents=True, exist_ok=True)
+            (jdir / "inputs" / "reconstruction").mkdir(parents=True, exist_ok=True)
+            if submission["stage"] == "refine":
+                (jdir / "inputs" / "splat").mkdir(parents=True, exist_ok=True)
+            self.artifacts_dir(job_id).mkdir(parents=True, exist_ok=True)
+            self.events_log_path(job_id).touch(exist_ok=True)
+
+            for entry, cached_path in cached_matches:
+                dest = safe_resolve_under(
+                    self.input_dir(job_id, "capture"), entry["relativePath"]
+                )
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    dest.hardlink_to(cached_path)
+                except OSError:
+                    shutil.copy2(cached_path, dest)
+                key = f"{entry['role']}:{entry['relativePath']}"
+                rec.accepted_files[key] = dict(entry)
 
             self._jobs[job_id] = rec
             self._condition_for(job_id)
@@ -282,12 +361,18 @@ class JobStore:
         is_final: bool,
         data: bytes,
     ) -> dict[str, Any]:
+        if role not in _ROLE_FOLDERS:
+            raise ValueError(f"Unsupported file role: {role!r}")
         rel = validate_relative_path(relative_path)
         expected_digest = validate_sha256_hex(expected_sha256)
         if offset < 0 or total_bytes < 0:
             raise ValueError("offset and totalBytes must be non-negative")
         if offset + len(data) > total_bytes:
             raise ValueError("Chunk exceeds declared totalBytes")
+        if role == "splat" and total_bytes > self.max_splat_file_bytes:
+            raise ValueError(
+                f"Splat upload {rel!r} ({total_bytes} bytes) exceeds maximum allowed size of {self.max_splat_file_bytes} bytes"
+            )
 
         with self._lock:
             rec = self._jobs.get(job_id)
@@ -311,50 +396,106 @@ class JobStore:
                 raise ValueError(f"File metadata mismatch for {key!r}")
 
             dest = safe_resolve_under(self.input_dir(job_id, role), rel)
-            dest.parent.mkdir(parents=True, exist_ok=True)
             part_path = dest.with_name(dest.name + ".part")
+            if dest.is_symlink() or part_path.is_symlink():
+                raise ValueError(f"Symlink target not allowed for {rel!r}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            already_accepted = key in rec.accepted_files
+            src_capture_id = rec.submission["sourceCaptureId"]
 
-        # Write chunk outside the global lock for concurrent chunked uploads.
-        if offset == 0 and part_path.exists():
-            part_path.unlink()
-        mode = "r+b" if part_path.exists() else "wb"
-        with part_path.open(mode) as handle:
-            handle.seek(offset)
-            handle.write(data)
-        received_bytes = part_path.stat().st_size
+        file_lock = self._file_lock_for(f"{job_id}:{key}")
+        with file_lock:
+            if dest.is_symlink() or part_path.is_symlink():
+                raise ValueError(f"Symlink target not allowed for {rel!r}")
 
-        sha_verified = False
-        complete = False
-        if is_final or (total_bytes == 0 and offset == 0):
-            if received_bytes != total_bytes:
+            # Handle idempotent retry of an already completed file; reject mismatched bytes.
+            if already_accepted and dest.is_file():
+                with dest.open("rb") as handle:
+                    handle.seek(offset)
+                    existing_slice = handle.read(len(data))
+                if existing_slice != data:
+                    raise ValueError(
+                        f"Inconsistent retry at offset {offset} for completed file {rel!r}"
+                    )
+                return {
+                    "role": role,
+                    "relativePath": rel,
+                    "receivedBytes": total_bytes,
+                    "complete": True,
+                    "sha256Verified": True,
+                }
+
+            current_size = part_path.stat().st_size if part_path.exists() else 0
+            if offset > current_size:
                 raise ValueError(
-                    f"Incomplete file {rel!r}: expected {total_bytes} bytes, received {received_bytes}"
+                    f"Chunk offset {offset} leaves a hole after {current_size} received bytes for {rel!r}"
                 )
-            actual_digest = sha256_file(part_path)
-            if actual_digest != expected_digest:
-                part_path.unlink(missing_ok=True)
-                raise ValueError(
-                    f"SHA-256 mismatch for {rel!r}: expected {expected_digest}, got {actual_digest}"
-                )
-            part_path.replace(dest)
-            sha_verified = True
-            complete = True
 
-            # Populate capture cache so subsequent stages (e.g. train after reconstruct) skip re-upload.
-            if role == "capture":
-                src_id = rec.submission["sourceCaptureId"]
-                cached_path = self._cache_file_path(src_id, rel)
-                cached_path.parent.mkdir(parents=True, exist_ok=True)
-                if not cached_path.exists():
+            if offset < current_size:
+                overlap_len = min(len(data), current_size - offset)
+                if overlap_len > 0:
+                    with part_path.open("rb") as handle:
+                        handle.seek(offset)
+                        existing = handle.read(overlap_len)
+                    if existing != data[:overlap_len]:
+                        raise ValueError(
+                            f"Inconsistent retry at offset {offset} for {rel!r}: bytes differ from previously uploaded data"
+                        )
+                tail = data[overlap_len:]
+                write_offset = current_size
+            else:
+                tail = data
+                write_offset = offset
+
+            if tail:
+                self._check_storage_capacity(len(tail), check_job_quota=False)
+                mode = "r+b" if part_path.exists() else "wb"
+                with part_path.open(mode) as handle:
+                    handle.seek(write_offset)
+                    handle.write(tail)
+            elif total_bytes == 0 and offset == 0 and not part_path.exists():
+                part_path.write_bytes(b"")
+
+            received_bytes = part_path.stat().st_size if part_path.exists() else 0
+
+            sha_verified = False
+            complete = False
+            if is_final or (total_bytes == 0 and offset == 0):
+                if received_bytes != total_bytes:
+                    raise ValueError(
+                        f"Incomplete file {rel!r}: expected {total_bytes} bytes, received {received_bytes}"
+                    )
+                actual_digest = sha256_file(part_path)
+                if actual_digest != expected_digest:
+                    part_path.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"SHA-256 mismatch for {rel!r}: expected {expected_digest}, got {actual_digest}"
+                    )
+                if role == "splat":
                     try:
-                        cached_path.hardlink_to(dest)
-                    except OSError:
-                        shutil.copy2(dest, cached_path)
+                        validate_splat_ply_file(part_path)
+                    except ValueError:
+                        part_path.unlink(missing_ok=True)
+                        raise
+                part_path.replace(dest)
+                sha_verified = True
+                complete = True
 
-            with self._lock:
-                rec.accepted_files[key] = dict(declared)
-                rec.updated_at = utc_now_iso()
-                self._persist(rec)
+                # Populate capture cache so subsequent stages (e.g. train/refine) skip re-upload.
+                if role == "capture":
+                    cached_path = self._cache_file_path(src_capture_id, rel)
+                    cached_path.parent.mkdir(parents=True, exist_ok=True)
+                    if not cached_path.exists() and not cached_path.is_symlink():
+                        try:
+                            cached_path.hardlink_to(dest)
+                        except OSError:
+                            shutil.copy2(dest, cached_path)
+
+                with self._lock:
+                    rec_now = self._jobs[job_id]
+                    rec_now.accepted_files[key] = dict(declared)
+                    rec_now.updated_at = utc_now_iso()
+                    self._persist(rec_now)
 
         return {
             "role": role,
@@ -483,6 +624,8 @@ class JobStore:
             rec.telemetry["training"] = event["training"]
         if "reconstruction" in event and isinstance(event["reconstruction"], dict):
             rec.telemetry["reconstruction"] = event["reconstruction"]
+        if "eval" in event and isinstance(event["eval"], dict):
+            rec.telemetry["eval"] = event["eval"]
         if "detail" in event and event["detail"]:
             rec.message = str(event["detail"])
         return event
@@ -562,12 +705,23 @@ class JobStore:
         source_capture_id: str | None = None,
         capture_session_id: str | None = None,
         runs_product_loop: bool | None = None,
+        stage: str | None = None,
+        include_refine: bool = False,
     ) -> list[dict[str, Any]]:
-        """Exact-match query mirroring SplatComputeJobQuery."""
+        """Exact-match query mirroring SplatComputeJobQuery.
+
+        Hides `stage == "refine"` jobs from legacy unfiltered queries unless
+        `stage="refine"` or `include_refine=True` is explicitly passed.
+        """
         with self._lock:
             results: list[dict[str, Any]] = []
             for rec in self._jobs.values():
                 sub = rec.submission
+                if stage is not None:
+                    if sub["stage"] != stage:
+                        continue
+                elif not include_refine and sub["stage"] == "refine":
+                    continue
                 if attempt_id is not None and sub["attemptId"] != attempt_id:
                     continue
                 if source_capture_id is not None and sub["sourceCaptureId"] != source_capture_id:
@@ -746,6 +900,8 @@ class JobStore:
                     shutil.rmtree(jdir, ignore_errors=True)
                     self._jobs.pop(jid, None)
                     self._conditions.pop(jid, None)
+                    for fkey in [k for k in self._file_locks if k.startswith(f"{jid}:")]:
+                        self._file_locks.pop(fkey, None)
                 for jid, paths in staging_to_strip:
                     if jid in removed_job_ids:
                         continue

@@ -30,7 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .protocol import PROTOCOL_VERSION, sha256_file, utc_now_iso
+from .protocol import PROTOCOL_VERSION, VALID_STAGES, sha256_file, utc_now_iso
+from .refine import REFINE_MODEL_REGISTRY, descriptors_for_models, parse_env_refine_models
 from .runners import JobRunner
 from .store import JobRecord, JobStore
 
@@ -329,6 +330,7 @@ class ColabBridgeConfig:
     max_poll_timeouts: int = 6  # consecutive `colab exec` poll timeouts tolerated before failing
     max_job_duration_seconds: float = 12 * 3600.0
     status_cache_ttl_seconds: float = DEFAULT_STATUS_CACHE_TTL_SECONDS
+    enabled_refine_models: tuple[str, ...] | None = None
 
 
 class ColabBridgeRunner(JobRunner):
@@ -363,8 +365,19 @@ class ColabBridgeRunner(JobRunner):
                     protected.add(jid)
         return protected
 
+    def enabled_refine_models(self) -> list[str]:
+        if resolve_colab_binary(self.config.colab_binary) is None:
+            return []
+        raw = (
+            self.config.enabled_refine_models
+            if self.config.enabled_refine_models is not None
+            else parse_env_refine_models()
+        )
+        return [m for m in raw if m in REFINE_MODEL_REGISTRY and m != "mock"]
+
     def health_metadata(self) -> dict[str, Any]:
         available = resolve_colab_binary(self.config.colab_binary) is not None
+        refine_models = self.enabled_refine_models() if available else []
         meta: dict[str, Any] = {
             "ok": available,
             "provider": self.provider_name,
@@ -377,12 +390,14 @@ class ColabBridgeRunner(JobRunner):
                 "reconstruct": available,
                 "glomap": available,
                 "train": available,
+                "refine": refine_models,
                 "previewSplat": available,
                 "previewRenders": available,
                 "resumableUpload": True,
                 "rangeDownload": True,
                 "sseEvents": True,
             },
+            "refineModels": descriptors_for_models(refine_models),
         }
         if not available:
             meta["reason"] = (
@@ -549,6 +564,9 @@ class ColabBridgeRunner(JobRunner):
         self.stop_all_sessions()
 
     def execute(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
+        stage = rec.submission.get("stage")
+        if stage not in VALID_STAGES:
+            raise ValueError(f"Unsupported job stage for Colab bridge: {stage!r}")
         job_id = rec.job_id
         session = self._session_name(job_id)
         rate = GPU_HOURLY_RATES_ESTIMATE.get(self.config.gpu, 2.73)
@@ -747,6 +765,11 @@ class ColabBridgeRunner(JobRunner):
             with tarfile.open(tar_path, "w") as tar:
                 tar.add(self.store.input_dir(job_id, "capture"), arcname="capture")
                 tar.add(self.store.input_dir(job_id, "reconstruction"), arcname="reconstruction")
+                splat_dir = self.store.input_dir(job_id, "splat")
+                if splat_dir.exists():
+                    tar.add(splat_dir, arcname="splat")
+                elif rec.submission.get("stage") == "refine":
+                    raise FileNotFoundError(f"Missing inputs/splat directory for refine job {job_id}")
                 cfg_path = tmp_dir / "submission.json"
                 cfg_path.write_text(json.dumps(rec.submission, indent=2), encoding="utf-8")
                 tar.add(cfg_path, arcname="submission.json")

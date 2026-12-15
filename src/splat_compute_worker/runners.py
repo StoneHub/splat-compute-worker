@@ -11,7 +11,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from .preview import (
     export_compact_gsplat_preview_ply,
@@ -19,7 +19,31 @@ from .preview import (
     write_sparse_points_as_splat_ply,
 )
 from .protocol import PROTOCOL_VERSION, TERMINAL_STATES, utc_now_iso
+from .refine import (
+    REFINE_MODEL_REGISTRY,
+    build_fill_angles_trajectories,
+    build_repair_candidate_cameras,
+    clear_cuda_cache,
+    compute_surface_obb_plane_loss,
+    create_enhancer,
+    descriptors_for_models,
+    execute_sequential_refine_rounds,
+    is_cuda_enhancer_installed,
+    load_ply_to_gsplat_params,
+    parse_env_refine_models,
+    parse_ply_header,
+    run_with_oom_resolution_backoff,
+    save_gsplat_params_to_ply,
+    split_holdout_indices,
+    tag_ply_copy,
+)
 from .store import JobRecord, JobStore
+
+_STAGE_INITIAL_PHASE = {
+    "reconstruct": "reconstructing",
+    "train": "training",
+    "refine": "refining",
+}
 
 
 def query_nvidia_gpu() -> dict[str, Any] | None:
@@ -109,7 +133,15 @@ class JobRunner(ABC):
     def _protected_job_ids(self) -> set[str]:
         return set()
 
+    def enabled_refine_models(self) -> list[str]:
+        """Return enabled/installed refine model IDs advertised in GET /v1/health."""
+        return []
+
+    def refine_model_descriptors(self) -> list[dict[str, Any]]:
+        return descriptors_for_models(self.enabled_refine_models())
+
     def health_metadata(self) -> dict[str, Any]:
+        refine_models = self.enabled_refine_models()
         return {
             "ok": True,
             "provider": self.provider_name,
@@ -118,12 +150,14 @@ class JobRunner(ABC):
                 "reconstruct": True,
                 "glomap": True,
                 "train": True,
+                "refine": refine_models,
                 "previewSplat": True,
                 "previewRenders": True,
                 "resumableUpload": True,
                 "rangeDownload": True,
                 "sseEvents": True,
             },
+            "refineModels": descriptors_for_models(refine_models),
         }
 
     def status_metadata(self, *, force_refresh: bool = False) -> dict[str, Any]:
@@ -196,16 +230,18 @@ class JobRunner(ABC):
                 self._emit_cancelled(job_id, "Job cancelled while queued")
                 return
 
+            stage = rec.submission["stage"]
+            initial_phase = _STAGE_INITIAL_PHASE.get(stage)
+            if initial_phase is None:
+                raise ValueError(f"Unsupported job stage: {stage!r}")
             self.store.mark_state(job_id, "running", message="Starting remote job")
-            self._log_job_event("job_started", job_id, stage=rec.submission["stage"])
+            self._log_job_event("job_started", job_id, stage=stage)
             self.store.append_event(
                 job_id,
                 {
                     "kind": "started",
-                    "phase": "reconstructing"
-                    if rec.submission["stage"] == "reconstruct"
-                    else "training",
-                    "detail": f"Started {rec.submission['stage']} on {self.provider_name}",
+                    "phase": initial_phase,
+                    "detail": f"Started {stage} on {self.provider_name}",
                 },
             )
             self.execute(rec, cancel_ev)
@@ -267,9 +303,21 @@ class MockRunner(JobRunner):
 
     provider_name = "mock"
 
-    def __init__(self, store: JobStore, step_delay_seconds: float = 0.05) -> None:
+    def __init__(
+        self,
+        store: JobStore,
+        step_delay_seconds: float = 0.05,
+        *,
+        enabled_refine_models: Sequence[str] | None = ("mock",),
+    ) -> None:
         super().__init__(store)
         self.step_delay_seconds = step_delay_seconds
+        self._enabled_refine_models = [
+            m for m in (enabled_refine_models or ()) if m in REFINE_MODEL_REGISTRY
+        ]
+
+    def enabled_refine_models(self) -> list[str]:
+        return list(self._enabled_refine_models)
 
     def health_metadata(self) -> dict[str, Any]:
         meta = super().health_metadata()
@@ -281,10 +329,15 @@ class MockRunner(JobRunner):
         return meta
 
     def execute(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
-        if rec.submission["stage"] == "reconstruct":
+        stage = rec.submission["stage"]
+        if stage == "reconstruct":
             self._execute_reconstruct(rec, cancel_ev)
-        else:
+        elif stage == "train":
             self._execute_train(rec, cancel_ev)
+        elif stage == "refine":
+            self._execute_refine(rec, cancel_ev)
+        else:
+            raise ValueError(f"Unsupported job stage: {stage!r}")
 
     def _execute_reconstruct(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
         job_id = rec.job_id
@@ -598,17 +651,281 @@ class MockRunner(JobRunner):
             },
         )
 
+    def _execute_refine(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
+        job_id = rec.job_id
+        cfg = rec.submission["refineConfig"]
+        mode = str(cfg["mode"])
+        model = str(cfg["model"])
+        strength = str(cfg["strength"])
+        distill_steps = int(cfg["distillSteps"])
+        art_dir = self.store.artifacts_dir(job_id)
+
+        splat_entry = next((f for f in rec.submission["files"] if f["role"] == "splat"), None)
+        if splat_entry is None:
+            raise FileNotFoundError("Missing declared splat .ply input for refine job")
+        input_ply = self.store.input_dir(job_id, "splat") / splat_entry["relativePath"]
+        if not input_ply.is_file():
+            raise FileNotFoundError(f"Uploaded splat input not found: {splat_entry['relativePath']!r}")
+        ply_info = parse_ply_header(input_ply)
+
+        exported: list[dict[str, Any]] = []
+        t0 = time.monotonic()
+
+        # Phase A: Render candidate views + alpha maps.
+        if cancel_ev.is_set():
+            self._emit_cancelled(job_id, "Refine cancelled before render phase")
+            return
+        time.sleep(self.step_delay_seconds)
+        num_candidates = max(len(cfg.get("targetCameras") or []), 4)
+        self.store.append_event(
+            job_id,
+            {
+                "kind": "progress",
+                "phase": "refining",
+                "subphase": "refine:render",
+                "detail": f"Phase A: rendered {num_candidates} candidate views + alpha maps",
+                "current": 1,
+                "total": 3,
+                "gpu": {
+                    "providerName": "Mock GPU",
+                    "deviceName": "Mock NVIDIA L4",
+                    "utilizationPercent": 88.0,
+                    "vramUsedBytes": int(6.0 * 1024**3),
+                    "vramTotalBytes": 24 * 1024**3,
+                    "computeUnitsUsed": 0.02,
+                    "computeUnitRatePerHour": 2.73,
+                },
+            },
+        )
+
+        # Phase B: Enhance rendered candidates with selected model.
+        if cancel_ev.is_set():
+            self._emit_cancelled(job_id, "Refine cancelled during enhance phase")
+            return
+        time.sleep(self.step_delay_seconds)
+        self.store.append_event(
+            job_id,
+            {
+                "kind": "progress",
+                "phase": "refining",
+                "subphase": "refine:enhance",
+                "detail": f"Phase B: enhanced {num_candidates} views with {model} ({strength})",
+                "current": 2,
+                "total": 3,
+                "gpu": {
+                    "providerName": "Mock GPU",
+                    "deviceName": "Mock NVIDIA L4",
+                    "utilizationPercent": 94.0,
+                    "vramUsedBytes": int(11.5 * 1024**3),
+                    "vramTotalBytes": 24 * 1024**3,
+                    "computeUnitsUsed": 0.05,
+                    "computeUnitRatePerHour": 2.73,
+                },
+            },
+        )
+
+        # Phase C: Anchored gsplat distillation with periodic preview-splat & eval.
+        milestones = sorted({max(1, distill_steps // 2), distill_steps})
+        for idx, step in enumerate(milestones, start=1):
+            if cancel_ev.is_set():
+                self._emit_cancelled(job_id, f"Refine cancelled at distill step {step}")
+                return
+            time.sleep(self.step_delay_seconds)
+            elapsed = max(0.05, time.monotonic() - t0)
+            frac = step / max(1, distill_steps)
+            loss = round(0.14 * (1.0 - 0.55 * frac), 4)
+            psnr = round(24.8 + 1.4 * frac, 2)
+            self.store.append_event(
+                job_id,
+                {
+                    "kind": "progress",
+                    "phase": "refining",
+                    "subphase": "refine:distill",
+                    "detail": f"Phase C: distill step {step} / {distill_steps} · loss {loss:.4f}",
+                    "current": step,
+                    "total": distill_steps,
+                    "training": {
+                        "backendName": f"gsplat-refine-mock:{model}",
+                        "deviceName": "Mock NVIDIA L4",
+                        "currentStep": step,
+                        "totalSteps": distill_steps,
+                        "activeSplatCount": ply_info.vertex_count,
+                        "maxSplatCount": ply_info.vertex_count,
+                        "stepsPerSecond": round(step / elapsed, 2),
+                        "elapsedSeconds": round(elapsed, 2),
+                        "loss": loss,
+                        "psnr": psnr,
+                    },
+                    "gpu": {
+                        "providerName": "Mock GPU",
+                        "deviceName": "Mock NVIDIA L4",
+                        "utilizationPercent": 96.0,
+                        "vramUsedBytes": int(8.2 * 1024**3),
+                        "vramTotalBytes": 24 * 1024**3,
+                        "computeUnitsUsed": round(0.06 + 0.03 * idx, 3),
+                        "computeUnitRatePerHour": 2.73,
+                    },
+                },
+            )
+
+            if idx == 1:
+                pts = [
+                    (
+                        math.cos(k * 0.2) * 1.1,
+                        math.sin(k * 0.13) * 0.6,
+                        math.sin(k * 0.2) * 1.1,
+                        130,
+                        180,
+                        220,
+                    )
+                    for k in range(180)
+                ]
+                preview_path = art_dir / f"refine_preview_step_{step:06d}.ply"
+                write_sparse_points_as_splat_ply(preview_path, pts)
+                prev_art = self.store.register_artifact(
+                    job_id,
+                    kind="preview-splat",
+                    label=preview_path.name,
+                    file_path=preview_path,
+                    content_type="application/octet-stream",
+                    step=step,
+                    psnr=psnr,
+                )
+                exported.append(prev_art)
+                self.store.append_event(
+                    job_id,
+                    {
+                        "kind": "artifact",
+                        "phase": "refining",
+                        "detail": f"Refine 3D preview ready at step {step}",
+                        "artifact": prev_art,
+                    },
+                )
+
+                render_path = art_dir / f"refine_render_step_{step:06d}.jpg"
+                ctype = _tiny_ppm_or_jpeg(render_path, 90, 155, 215)
+                render_art = self.store.register_artifact(
+                    job_id,
+                    kind="preview-render",
+                    label=render_path.name,
+                    file_path=render_path,
+                    content_type=ctype,
+                    step=step,
+                    camera_name="candidate_0000",
+                    psnr=psnr,
+                )
+                exported.append(render_art)
+                self.store.append_event(
+                    job_id,
+                    {
+                        "kind": "artifact",
+                        "phase": "refining",
+                        "detail": f"Refine render preview ready at step {step}",
+                        "artifact": render_art,
+                    },
+                )
+
+        # Emit holdout eval summary event.
+        self.store.append_event(
+            job_id,
+            {
+                "kind": "eval",
+                "phase": "refining",
+                "subphase": "refine:eval",
+                "detail": f"Holdout eval: 26.20 dB (+0.12 dB vs baseline, mode={mode})",
+                "eval": {
+                    "mode": mode,
+                    "model": model,
+                    "baselineHoldoutPsnr": 26.08,
+                    "refinedHoldoutPsnr": 26.20,
+                    "psnrDeltaDb": 0.12,
+                    "meanVoidFraction": 0.04,
+                },
+            },
+        )
+
+        # Copy & cleanly tag the parent PLY without corrupting vertex layout or coordinate space.
+        final_ply = art_dir / f"refined_{mode}_{distill_steps}.ply"
+        tag_ply_copy(
+            input_ply,
+            final_ply,
+            comments=[
+                f"splat_refine mode={mode} model={model} strength={strength} steps={distill_steps} space={cfg['coordinateSpace']}"
+            ],
+        )
+        final_art = self.store.register_artifact(
+            job_id,
+            kind="splat-ply",
+            label=final_ply.name,
+            file_path=final_ply,
+            content_type="application/octet-stream",
+            step=distill_steps,
+            psnr=26.2,
+        )
+        exported.append(final_art)
+        self.store.append_event(
+            job_id,
+            {
+                "kind": "artifact",
+                "phase": "exporting",
+                "detail": "Final refined splat exported",
+                "artifact": final_art,
+            },
+        )
+        result = {
+            "status": "succeeded",
+            "message": f"Refined {ply_info.vertex_count} splats ({mode} via {model}, {distill_steps} steps)",
+            "artifacts": exported,
+        }
+        self.store.finish_job(
+            job_id,
+            "succeeded",
+            message=result["message"],
+            result=result,
+            event_payload={
+                "kind": "finished",
+                "phase": "completed",
+                "detail": result["message"],
+                "result": result,
+            },
+        )
+
 
 class LocalCUDARunner(JobRunner):
     """Linux/NVIDIA CUDA executor using pycolmap (COLMAP/GLOMAP) and gsplat."""
 
     provider_name = "linux-cuda"
 
+    def __init__(
+        self,
+        store: JobStore,
+        *,
+        max_concurrent_jobs: int = 1,
+        enabled_refine_models: Sequence[str] | None = None,
+    ) -> None:
+        super().__init__(store, max_concurrent_jobs=max_concurrent_jobs)
+        self._explicit_refine_models = (
+            [m for m in enabled_refine_models if m in REFINE_MODEL_REGISTRY and m != "mock"]
+            if enabled_refine_models is not None
+            else None
+        )
+
+    def enabled_refine_models(self) -> list[str]:
+        if self._explicit_refine_models is not None:
+            return list(self._explicit_refine_models)
+        opted_in = parse_env_refine_models()
+        return [m for m in opted_in if is_cuda_enhancer_installed(m)]
+
     def execute(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
-        if rec.submission["stage"] == "reconstruct":
+        stage = rec.submission["stage"]
+        if stage == "reconstruct":
             self._run_reconstruct(rec, cancel_ev)
-        else:
+        elif stage == "train":
             self._run_train(rec, cancel_ev)
+        elif stage == "refine":
+            self._run_refine(rec, cancel_ev)
+        else:
+            raise ValueError(f"Unsupported job stage: {stage!r}")
 
     def _run_reconstruct(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
         import pycolmap
@@ -1016,6 +1333,589 @@ class LocalCUDARunner(JobRunner):
             {"kind": "artifact", "phase": "exporting", "artifact": final_art},
         )
         msg = f"Trained {iters} steps ({int(params['means'].shape[0])} splats)"
+        result = {"status": "succeeded", "message": msg, "artifacts": exported}
+        self.store.finish_job(
+            job_id,
+            "succeeded",
+            message=msg,
+            result=result,
+            event_payload={"kind": "finished", "phase": "completed", "detail": msg, "result": result},
+        )
+
+    def _run_refine(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
+        """24 GB L4 VRAM-safe sequential CUDA refine pipeline (Phase A Render -> Phase B Enhance -> Phase C Distill)."""
+        import numpy as np
+        import pycolmap
+        import torch
+        import torch.nn.functional as F
+        from gsplat import MCMCStrategy, rasterization
+        from PIL import Image
+        from pytorch_msssim import ssim
+
+        job_id = rec.job_id
+        cfg = rec.submission["refineConfig"]
+        mode = str(cfg["mode"])
+        model_id = str(cfg["model"])
+        strength = str(cfg["strength"])
+        total_distill_steps = int(cfg["distillSteps"])
+        anchor_weight = float(cfg["anchorRealViewWeight"])
+        preview_interval = max(1, int(cfg["previewIntervalSteps"]))
+        surface_constraints = list(cfg.get("surfaceConstraints") or [])
+        meters_per_unit = cfg.get("metersPerSourceUnit")
+        target_cameras = list(cfg.get("targetCameras") or [])
+
+        splat_entry = next((f for f in rec.submission["files"] if f["role"] == "splat"), None)
+        if splat_entry is None:
+            raise FileNotFoundError("Missing declared splat .ply input for refine job")
+        input_ply = self.store.input_dir(job_id, "splat") / splat_entry["relativePath"]
+        if not input_ply.is_file():
+            raise FileNotFoundError(f"Splat input file missing: {splat_entry['relativePath']!r}")
+
+        images_dir = self.store.input_dir(job_id, "capture")
+        recon_dir = self.store.input_dir(job_id, "reconstruction")
+        work_dir = self.store.job_dir(job_id) / "work" / "refine"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        art_dir = self.store.artifacts_dir(job_id)
+        exported: list[dict[str, Any]] = []
+        t0 = time.monotonic()
+
+        # 1. Load parent PLY directly into gsplat tensors on CPU (preserving exact world transform & SH degree).
+        self.store.append_event(
+            job_id,
+            {
+                "kind": "loading",
+                "phase": "refining",
+                "subphase": "refine:load",
+                "detail": f"Loading parent splat {splat_entry['relativePath']} directly into gsplat tensors",
+            },
+        )
+        cpu_params, sh_degree = load_ply_to_gsplat_params(input_ply, device="cpu")
+        initial_splat_count = int(cpu_params["means"].shape[0])
+
+        # Load COLMAP cameras and keep real training images on disk (stream 1 frame at a time!).
+        sparse_dir = _locate_sparse_model(recon_dir)
+        colmap_model = pycolmap.Reconstruction(str(sparse_dir))
+        images_root = images_dir.resolve()
+        frame_records: list[dict[str, Any]] = []
+        for img in sorted(colmap_model.images.values(), key=lambda x: x.name):
+            img_path = (images_root / img.name).resolve()
+            if img_path == images_root or images_root not in img_path.parents:
+                raise ValueError(f"COLMAP image path escapes capture root: {img.name!r}")
+            if not img_path.is_file():
+                continue
+            cam = colmap_model.cameras[img.camera_id]
+            with Image.open(img_path) as pil_hdr:
+                w, h = pil_hdr.size
+            fx, fy, cx, cy = _camera_intrinsics(cam, w, h)
+            pose = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
+            rot = pose.rotation.matrix()
+            trans = pose.translation
+            w2c = [
+                [float(rot[0, 0]), float(rot[0, 1]), float(rot[0, 2]), float(trans[0])],
+                [float(rot[1, 0]), float(rot[1, 1]), float(rot[1, 2]), float(trans[1])],
+                [float(rot[2, 0]), float(rot[2, 1]), float(rot[2, 2]), float(trans[2])],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+            frame_records.append(
+                {
+                    "name": img.name,
+                    "path": img_path,
+                    "width": int(w),
+                    "height": int(h),
+                    "fx": float(fx),
+                    "fy": float(fy),
+                    "cx": float(cx),
+                    "cy": float(cy),
+                    "worldToCamera": w2c,
+                }
+            )
+        if not frame_records:
+            raise RuntimeError("No capture reference frames matched the reconstruction model")
+
+        train_indices, holdout_indices = split_holdout_indices(len(frame_records), holdout_stride=8)
+        train_frames = [frame_records[i] for i in train_indices]
+        holdout_frames = [frame_records[i] for i in holdout_indices]
+
+        def _load_frame_tensor(path: Path, target_w: int, target_h: int) -> Any:
+            with Image.open(path) as pil:
+                rgb = pil.convert("RGB")
+                if rgb.size != (target_w, target_h):
+                    rgb = rgb.resize((target_w, target_h), Image.BILINEAR)
+                arr = np.array(rgb, dtype=np.uint8)
+            return torch.from_numpy(arr).to(device="cuda", dtype=torch.float32)[None] / 255.0
+
+        def _scaled_dims(w: int, h: int, max_res: int) -> tuple[int, int, float]:
+            if max(w, h) <= max_res:
+                return w, h, 1.0
+            scale = max_res / float(max(w, h))
+            return max(16, int(round(w * scale))), max(16, int(round(h * scale))), scale
+
+        def _make_colors(p: dict[str, Any]) -> Any:
+            if p["shN"].shape[1] > 0:
+                return torch.cat([p["sh0"], p["shN"]], dim=1)
+            return p["sh0"]
+
+        def _evaluate_holdout(gpu_p: dict[str, Any], max_res: int) -> float | None:
+            if not holdout_frames:
+                return None
+            psnrs: list[float] = []
+            with torch.no_grad():
+                colors = _make_colors(gpu_p)
+                quats_n = F.normalize(gpu_p["quats"], dim=-1)
+                scales_e = torch.exp(gpu_p["scales"])
+                opacs_s = torch.sigmoid(gpu_p["opacities"])
+                for hf in holdout_frames[:8]:
+                    rw, rh, sc = _scaled_dims(hf["width"], hf["height"], max_res)
+                    k_mat = torch.tensor(
+                        [[hf["fx"] * sc, 0.0, hf["cx"] * sc], [0.0, hf["fy"] * sc, hf["cy"] * sc], [0.0, 0.0, 1.0]],
+                        dtype=torch.float32,
+                        device="cuda",
+                    )
+                    w2c_t = torch.tensor(hf["worldToCamera"], dtype=torch.float32, device="cuda")
+                    gt = _load_frame_tensor(hf["path"], rw, rh)
+                    renders, _, _ = rasterization(
+                        means=gpu_p["means"],
+                        quats=quats_n,
+                        scales=scales_e,
+                        opacities=opacs_s,
+                        colors=colors,
+                        viewmats=w2c_t[None],
+                        Ks=k_mat[None],
+                        width=rw,
+                        height=rh,
+                        sh_degree=sh_degree,
+                        packed=True,
+                    )
+                    mse = float(((renders[0].clamp(0, 1) - gt[0]) ** 2).mean().item())
+                    psnrs.append(-10.0 * math.log10(max(mse, 1e-8)))
+            return round(sum(psnrs) / len(psnrs), 2) if psnrs else None
+
+        # 2. Build candidate camera trajectories (strictly from train_frames; holdouts stay outside).
+        if mode == "fill_angles":
+            rounds_candidates = build_fill_angles_trajectories(
+                train_frames, target_cameras, rounds=(1.0 / 3.0, 2.0 / 3.0, 1.0)
+            )
+        else:
+            rounds_candidates = [
+                build_repair_candidate_cameras(
+                    train_frames, surface_constraints=surface_constraints, max_candidates=24
+                )
+            ]
+
+        working_res = 1600
+        # Evaluate baseline holdout PSNR before refinement.
+        gpu_eval = {k: v.to("cuda") for k, v in cpu_params.items()}
+        try:
+            baseline_psnr = _evaluate_holdout(gpu_eval, working_res)
+        finally:
+            del gpu_eval
+            clear_cuda_cache()
+
+        num_rounds = max(1, len(rounds_candidates))
+        steps_per_round = max(1, total_distill_steps // num_rounds)
+        strength_plane_weight = {"conservative": 0.05, "balanced": 0.15, "aggressive": 0.30}.get(strength, 0.15)
+        global_step = 0
+        void_fractions: list[float] = []
+
+        def _phase_a_render(round_idx: int, candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+            nonlocal working_res
+            round_dir = work_dir / f"round_{round_idx}" / "render"
+            round_dir.mkdir(parents=True, exist_ok=True)
+            self.store.append_event(
+                job_id,
+                {
+                    "kind": "progress",
+                    "phase": "refining",
+                    "subphase": "refine:render",
+                    "detail": f"Round {round_idx + 1}/{num_rounds} Phase A: rendering {len(candidates)} views",
+                    "current": round_idx,
+                    "total": num_rounds,
+                    "gpu": query_nvidia_gpu(),
+                },
+            )
+
+            def _do_render(max_res: int) -> list[dict[str, Any]]:
+                records: list[dict[str, Any]] = []
+                gpu_p = {k: v.to("cuda") for k, v in cpu_params.items()}
+                try:
+                    with torch.no_grad():
+                        colors = _make_colors(gpu_p)
+                        quats_n = F.normalize(gpu_p["quats"], dim=-1)
+                        scales_e = torch.exp(gpu_p["scales"])
+                        opacs_s = torch.sigmoid(gpu_p["opacities"])
+                        for cand in candidates:
+                            if cancel_ev.is_set():
+                                break
+                            rw, rh, sc = _scaled_dims(cand["width"], cand["height"], max_res)
+                            k_mat = torch.tensor(
+                                [
+                                    [cand["fx"] * sc, 0.0, cand["cx"] * sc],
+                                    [0.0, cand["fy"] * sc, cand["cy"] * sc],
+                                    [0.0, 0.0, 1.0],
+                                ],
+                                dtype=torch.float32,
+                                device="cuda",
+                            )
+                            w2c_t = torch.tensor(cand["worldToCamera"], dtype=torch.float32, device="cuda")
+                            renders, alphas, _ = rasterization(
+                                means=gpu_p["means"],
+                                quats=quats_n,
+                                scales=scales_e,
+                                opacities=opacs_s,
+                                colors=colors,
+                                viewmats=w2c_t[None],
+                                Ks=k_mat[None],
+                                width=rw,
+                                height=rh,
+                                sh_degree=sh_degree,
+                                packed=True,
+                            )
+                            rgb_u8 = (renders[0].clamp(0, 1) * 255.0).to(torch.uint8).cpu().numpy()
+                            alpha_np = alphas[0].squeeze(-1).clamp(0, 1).cpu().numpy().astype(np.float32)
+                            # Missing geometry is detected strictly via accumulated alpha < 0.5 (never black RGB).
+                            void_frac = float((alpha_np < 0.5).mean())
+                            void_fractions.append(void_frac)
+                            img_path = round_dir / f"{cand['id']}.png"
+                            alpha_path = round_dir / f"{cand['id']}_alpha.npy"
+                            Image.fromarray(rgb_u8).save(img_path)
+                            np.save(alpha_path, alpha_np)
+                            records.append(
+                                {
+                                    **cand,
+                                    "renderPath": img_path,
+                                    "alphaPath": alpha_path,
+                                    "renderWidth": rw,
+                                    "renderHeight": rh,
+                                    "renderScale": sc,
+                                    "voidFraction": void_frac,
+                                }
+                            )
+                finally:
+                    del gpu_p
+                    clear_cuda_cache()
+                return records
+
+            rendered, working_res = run_with_oom_resolution_backoff(
+                _do_render,
+                initial_resolution=working_res,
+                min_resolution=512,
+                on_backoff=lambda old_r, new_r: self.store.append_event(
+                    job_id,
+                    {
+                        "kind": "warning",
+                        "phase": "refining",
+                        "detail": f"CUDA OOM in render phase at {old_r}px; backing off to {new_r}px",
+                    },
+                ),
+            )
+            return rendered
+
+        def _phase_b_enhance(round_idx: int, rendered_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            enh_dir = work_dir / f"round_{round_idx}" / "enhanced"
+            enh_dir.mkdir(parents=True, exist_ok=True)
+            self.store.append_event(
+                job_id,
+                {
+                    "kind": "progress",
+                    "phase": "refining",
+                    "subphase": "refine:enhance",
+                    "detail": f"Round {round_idx + 1}/{num_rounds} Phase B: enhancing {len(rendered_records)} views with {model_id} (bf16)",
+                    "current": round_idx,
+                    "total": num_rounds,
+                    "gpu": query_nvidia_gpu(),
+                },
+            )
+            enhancer = create_enhancer(model_id)
+            enhancer.load(device="cuda", dtype="bfloat16")
+            enhanced: list[dict[str, Any]] = []
+            try:
+                for item in rendered_records:
+                    if cancel_ev.is_set():
+                        break
+                    ref_idx = int(item.get("nearestRefIndex", 0))
+                    ref_frame = train_frames[min(max(0, ref_idx), len(train_frames) - 1)]
+                    with Image.open(item["renderPath"]) as r_pil, Image.open(ref_frame["path"]) as ref_pil:
+                        r_rgb = r_pil.convert("RGB")
+                        ref_rgb = ref_pil.convert("RGB").resize(r_rgb.size, Image.BILINEAR)
+                        alpha_np = np.load(item["alphaPath"])
+                        out_img = enhancer.enhance_view(
+                            r_rgb,
+                            reference_image=ref_rgb,
+                            alpha_map=alpha_np,
+                            mode=mode,
+                            strength=strength,
+                        )
+                    out_path = enh_dir / f"{item['id']}.png"
+                    out_img.save(out_path)
+                    enhanced.append({**item, "enhancedPath": out_path})
+            finally:
+                enhancer.unload()
+                clear_cuda_cache()
+            return enhanced
+
+        def _phase_c_distill(round_idx: int, enhanced_records: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal cpu_params, working_res, global_step
+            round_steps = (
+                total_distill_steps - global_step
+                if round_idx == num_rounds - 1
+                else steps_per_round
+            )
+            if round_steps <= 0:
+                return {"round": round_idx, "steps": 0}
+
+            def _do_distill(max_res: int) -> dict[str, Any]:
+                nonlocal cpu_params, global_step
+                params = torch.nn.ParameterDict(
+                    {k: torch.nn.Parameter(v.clone().to("cuda")) for k, v in cpu_params.items()}
+                )
+                # Hard densification cap: allows controlled growth without ever truncating parent splats.
+                cap_max = max(initial_splat_count, min(int(initial_splat_count * 1.15), initial_splat_count + 250_000))
+                optimizers = {
+                    "means": torch.optim.Adam([params["means"]], lr=6e-5),
+                    "scales": torch.optim.Adam([params["scales"]], lr=2e-3),
+                    "quats": torch.optim.Adam([params["quats"]], lr=5e-4),
+                    "opacities": torch.optim.Adam([params["opacities"]], lr=2e-2),
+                    "sh0": torch.optim.Adam([params["sh0"]], lr=1.5e-3),
+                    "shN": torch.optim.Adam([params["shN"]], lr=1.5e-3 / 20.0),
+                }
+                strategy = MCMCStrategy(
+                    cap_max=cap_max,
+                    refine_start_iter=max(50, round_steps // 6),
+                    refine_stop_iter=max(100, int(round_steps * 0.8)),
+                )
+                strat_state = strategy.initialize_state()
+                last_loss = 0.0
+                steps_completed = 0
+                try:
+                    for local_step in range(round_steps):
+                        if cancel_ev.is_set():
+                            break
+                        use_real = (
+                            not enhanced_records
+                            or ((local_step % 100) / 100.0) < anchor_weight
+                        )
+                        if use_real:
+                            fr = train_frames[(global_step + local_step) % len(train_frames)]
+                            rw, rh, sc = _scaled_dims(fr["width"], fr["height"], max_res)
+                            gt = _load_frame_tensor(fr["path"], rw, rh)
+                            fx, fy, cx, cy = fr["fx"] * sc, fr["fy"] * sc, fr["cx"] * sc, fr["cy"] * sc
+                            w2c_t = torch.tensor(fr["worldToCamera"], dtype=torch.float32, device="cuda")
+                            cam_label = fr["name"]
+                        else:
+                            cand = enhanced_records[(global_step + local_step) % len(enhanced_records)]
+                            rw, rh, sc = _scaled_dims(cand["width"], cand["height"], max_res)
+                            gt = _load_frame_tensor(cand["enhancedPath"], rw, rh)
+                            fx, fy, cx, cy = cand["fx"] * sc, cand["fy"] * sc, cand["cx"] * sc, cand["cy"] * sc
+                            w2c_t = torch.tensor(cand["worldToCamera"], dtype=torch.float32, device="cuda")
+                            cam_label = cand["id"]
+
+                        k_mat = torch.tensor(
+                            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+                            dtype=torch.float32,
+                            device="cuda",
+                        )
+                        renders, _, info = rasterization(
+                            means=params["means"],
+                            quats=F.normalize(params["quats"], dim=-1),
+                            scales=torch.exp(params["scales"]),
+                            opacities=torch.sigmoid(params["opacities"]),
+                            colors=_make_colors(params),
+                            viewmats=w2c_t[None],
+                            Ks=k_mat[None],
+                            width=rw,
+                            height=rh,
+                            sh_degree=sh_degree,
+                            packed=True,
+                        )
+                        strategy.step_pre_backward(params, optimizers, strat_state, local_step, info)
+                        l1 = F.l1_loss(renders, gt)
+                        ssim_loss = 1.0 - ssim(
+                            renders.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), data_range=1.0
+                        )
+                        loss = 0.8 * l1 + 0.2 * ssim_loss
+                        if surface_constraints and meters_per_unit:
+                            plane_loss = compute_surface_obb_plane_loss(
+                                params["means"], params["opacities"], surface_constraints, meters_per_unit
+                            )
+                            loss = loss + strength_plane_weight * plane_loss
+                        loss.backward()
+                        for opt in optimizers.values():
+                            opt.step()
+                            opt.zero_grad(set_to_none=True)
+                        strategy.step_post_backward(
+                            params,
+                            optimizers,
+                            strat_state,
+                            local_step,
+                            info,
+                            lr=optimizers["means"].param_groups[0]["lr"],
+                        )
+                        last_loss = float(loss.item())
+                        steps_completed += 1
+                        cur_global = global_step + steps_completed
+
+                        if cur_global % 100 == 0 or local_step == round_steps - 1:
+                            elapsed = max(0.01, time.monotonic() - t0)
+                            its = cur_global / elapsed
+                            gpu_info = query_nvidia_gpu() or {}
+                            gpu_info["providerName"] = self.provider_name
+                            self.store.append_event(
+                                job_id,
+                                {
+                                    "kind": "progress",
+                                    "phase": "refining",
+                                    "subphase": "refine:distill",
+                                    "detail": f"Round {round_idx + 1}/{num_rounds} step {cur_global}/{total_distill_steps} · loss {last_loss:.4f}",
+                                    "current": cur_global,
+                                    "total": total_distill_steps,
+                                    "training": {
+                                        "backendName": f"gsplat-refine:{model_id}",
+                                        "deviceName": gpu_info.get("deviceName"),
+                                        "currentStep": cur_global,
+                                        "totalSteps": total_distill_steps,
+                                        "activeSplatCount": int(params["means"].shape[0]),
+                                        "maxSplatCount": cap_max,
+                                        "stepsPerSecond": round(its, 2),
+                                        "elapsedSeconds": round(elapsed, 1),
+                                        "loss": round(last_loss, 4),
+                                    },
+                                    "gpu": gpu_info,
+                                },
+                            )
+
+                        if cur_global % preview_interval == 0 and cur_global < total_distill_steps:
+                            prev_path = art_dir / f"refine_preview_step_{cur_global:06d}.ply"
+                            export_compact_gsplat_preview_ply(
+                                prev_path,
+                                means=params["means"],
+                                scales=params["scales"],
+                                quats=params["quats"],
+                                opacities=params["opacities"],
+                                sh0=params["sh0"],
+                                max_splats=100_000,
+                            )
+                            p_art = self.store.register_artifact(
+                                job_id,
+                                kind="preview-splat",
+                                label=prev_path.name,
+                                file_path=prev_path,
+                                step=cur_global,
+                            )
+                            exported.append(p_art)
+                            self.store.append_event(
+                                job_id,
+                                {"kind": "artifact", "phase": "refining", "artifact": p_art},
+                            )
+
+                            render_path = art_dir / f"refine_render_step_{cur_global:06d}.jpg"
+                            pil_out = Image.fromarray(
+                                (renders[0].detach().clamp(0, 1) * 255.0).to(torch.uint8).cpu().numpy()
+                            )
+                            pil_out.thumbnail((960, 960))
+                            pil_out.save(render_path, quality=85)
+                            r_art = self.store.register_artifact(
+                                job_id,
+                                kind="preview-render",
+                                label=render_path.name,
+                                file_path=render_path,
+                                content_type="image/jpeg",
+                                step=cur_global,
+                                camera_name=cam_label,
+                            )
+                            exported.append(r_art)
+                            self.store.append_event(
+                                job_id,
+                                {"kind": "artifact", "phase": "refining", "artifact": r_art},
+                            )
+
+                    # Persist updated parameters back to CPU cleanly before releasing GPU.
+                    cpu_params = {k: v.detach().cpu() for k, v in params.items()}
+                    global_step += steps_completed
+                    return {"round": round_idx, "steps": steps_completed, "loss": last_loss}
+                finally:
+                    del optimizers, params
+                    clear_cuda_cache()
+
+            summary, working_res = run_with_oom_resolution_backoff(
+                _do_distill,
+                initial_resolution=working_res,
+                min_resolution=512,
+                on_backoff=lambda old_r, new_r: self.store.append_event(
+                    job_id,
+                    {
+                        "kind": "warning",
+                        "phase": "refining",
+                        "detail": f"CUDA OOM in distill phase at {old_r}px; backing off to {new_r}px",
+                    },
+                ),
+            )
+            return summary
+
+        execute_sequential_refine_rounds(
+            rounds_candidates=rounds_candidates,
+            render_phase=_phase_a_render,
+            enhance_phase=_phase_b_enhance,
+            distill_phase=_phase_c_distill,
+            clear_cache=clear_cuda_cache,
+            is_cancelled=cancel_ev.is_set,
+        )
+        if cancel_ev.is_set():
+            self._emit_cancelled(job_id, f"Refine cancelled at step {global_step}")
+            return
+
+        # Evaluate post-refine holdout PSNR and emit eval event.
+        gpu_eval_post = {k: v.to("cuda") for k, v in cpu_params.items()}
+        try:
+            refined_psnr = _evaluate_holdout(gpu_eval_post, working_res)
+        finally:
+            del gpu_eval_post
+            clear_cuda_cache()
+
+        psnr_delta = (
+            round(refined_psnr - baseline_psnr, 2)
+            if (refined_psnr is not None and baseline_psnr is not None)
+            else None
+        )
+        mean_void = round(sum(void_fractions) / len(void_fractions), 4) if void_fractions else 0.0
+        self.store.append_event(
+            job_id,
+            {
+                "kind": "eval",
+                "phase": "refining",
+                "subphase": "refine:eval",
+                "detail": (
+                    f"Holdout eval: {refined_psnr} dB (delta {psnr_delta:+.2f} dB)"
+                    if psnr_delta is not None
+                    else f"Refine completed ({mode}, mean alpha-void {mean_void:.3f})"
+                ),
+                "eval": {
+                    "mode": mode,
+                    "model": model_id,
+                    "baselineHoldoutPsnr": baseline_psnr,
+                    "refinedHoldoutPsnr": refined_psnr,
+                    "psnrDeltaDb": psnr_delta,
+                    "meanVoidFraction": mean_void,
+                },
+            },
+        )
+
+        # Export refined full-SH PLY in exact original parent coordinate space.
+        final_ply = art_dir / f"splat_refined_{mode}_{global_step}.ply"
+        final_count = save_gsplat_params_to_ply(final_ply, cpu_params, sh_degree)
+        final_art = self.store.register_artifact(
+            job_id,
+            kind="splat-ply",
+            label=final_ply.name,
+            file_path=final_ply,
+            step=global_step,
+            psnr=refined_psnr,
+        )
+        exported.append(final_art)
+        self.store.append_event(
+            job_id,
+            {"kind": "artifact", "phase": "exporting", "artifact": final_art},
+        )
+        msg = f"Refined {final_count} splats ({mode} via {model_id}, {global_step} steps)"
         result = {"status": "succeeded", "message": msg, "artifacts": exported}
         self.store.finish_job(
             job_id,
