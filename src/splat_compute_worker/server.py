@@ -22,10 +22,11 @@ from .protocol import (
     MAX_PUT_CHUNK_BYTES,
     PROTOCOL_VERSION,
     TERMINAL_STATES,
+    redact_secrets_in_obj,
     utc_now_iso,
 )
 from .runners import JobRunner
-from .store import JobConflictError, JobStore
+from .store import JobConflictError, JobStore, StorageQuotaError
 
 DEFAULT_LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
 _DECIMAL_RE = re.compile(r"^[0-9]+$")
@@ -50,7 +51,8 @@ class RotatingJSONLLogger:
         self._lock = threading.Lock()
 
     def write(self, record: dict[str, Any]) -> None:
-        raw = (json.dumps({"ts": utc_now_iso(), **record}, separators=(",", ":")) + "\n").encode("utf-8")
+        safe_record = redact_secrets_in_obj(record)
+        raw = (json.dumps({"ts": utc_now_iso(), **safe_record}, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
             try:
                 self.log_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -260,11 +262,18 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
                     if "runsProductLoop" in qs
                     else None
                 )
+                include_refine = (
+                    qs["includeRefine"][0].lower() in ("1", "true", "yes")
+                    if "includeRefine" in qs
+                    else False
+                )
                 jobs = self.server.store.query_jobs(
                     attempt_id=qs.get("attemptId", [None])[0],
                     source_capture_id=qs.get("sourceCaptureId", [None])[0],
                     capture_session_id=qs.get("captureSessionId", [None])[0],
                     runs_product_loop=runs_loop,
+                    stage=qs.get("stage", [None])[0],
+                    include_refine=include_refine,
                 )
                 self._send_json(HTTPStatus.OK, {"jobs": jobs})
             elif len(parts) == 3 and parts[:2] == ["v1", "jobs"]:
@@ -294,7 +303,10 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
         try:
             if parts == ["v1", "jobs"]:
                 payload = self._read_json_body()
-                rec, created = self.server.store.create_or_get_job(payload)
+                rec, created = self.server.store.create_or_get_job(
+                    payload,
+                    allowed_refine_models=self.server.runner.enabled_refine_models(),
+                )
                 self._send_json(
                     HTTPStatus.CREATED if created else HTTPStatus.OK,
                     self.server.store.creation_response(rec),
@@ -356,6 +368,8 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
             self._send_http_error(exc)
         except JobConflictError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": "jobConflict", "message": str(exc)})
+        except StorageQuotaError as exc:
+            self._send_json(HTTPStatus.INSUFFICIENT_STORAGE, {"error": "insufficientStorage", "message": str(exc)})
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalidSubmission", "message": str(exc)})
         except Exception as exc:
@@ -400,6 +414,10 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
             if not body_consumed:
                 self.close_connection = True
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknownJob"})
+        except StorageQuotaError as exc:
+            if not body_consumed:
+                self.close_connection = True
+            self._send_json(HTTPStatus.INSUFFICIENT_STORAGE, {"error": "insufficientStorage", "message": str(exc)})
         except ValueError as exc:
             if not body_consumed:
                 self.close_connection = True

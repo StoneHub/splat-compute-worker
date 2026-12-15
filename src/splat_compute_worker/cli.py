@@ -124,6 +124,12 @@ def main_worker(argv: list[str] | None = None) -> int:
     parser.add_argument("--token", default=os.environ.get("SPLAT_WORKER_TOKEN"))
     parser.add_argument("--no-auth", action="store_true", help="Allowed ONLY with `--runner mock` on loopback.")
     parser.add_argument("--runner", choices=("cuda", "mock"), default="cuda")
+    parser.add_argument(
+        "--enable-refine-model",
+        action="append",
+        default=None,
+        help="Opt-in refine enhancer model ID to advertise (repeatable, e.g. difix_ref, genfusion).",
+    )
     args = parser.parse_args(argv)
 
     if args.no_auth and (args.runner != "mock" or not is_loopback_host(args.host)):
@@ -136,7 +142,14 @@ def main_worker(argv: list[str] | None = None) -> int:
     try:
         with _locked_data_dir(args.data_dir):
             store = JobStore(args.data_dir)
-            runner: JobRunner = MockRunner(store) if args.runner == "mock" else LocalCUDARunner(store)
+            if args.runner == "mock":
+                runner: JobRunner = (
+                    MockRunner(store, enabled_refine_models=args.enable_refine_model)
+                    if args.enable_refine_model is not None
+                    else MockRunner(store)
+                )
+            else:
+                runner = LocalCUDARunner(store, enabled_refine_models=args.enable_refine_model)
             return _serve(args.host, args.port, args.data_dir, token, runner, "splat-compute-worker", show_token=ephemeral_token)
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -410,6 +423,12 @@ def main_colab_bridge(argv: list[str] | None = None) -> int:
     parser.add_argument("--token", default=None, help="Explicit bearer token override (otherwise uses --token-file).")
     parser.add_argument("--rotate-token", action="store_true")
     parser.add_argument("--poll-interval", type=float, default=4.0)
+    parser.add_argument(
+        "--enable-refine-model",
+        action="append",
+        default=None,
+        help="Opt-in refine enhancer model ID to advertise on Colab (repeatable, e.g. difix_ref).",
+    )
     args = parser.parse_args(args_list)
 
     if not is_loopback_host(args.host):
@@ -438,7 +457,12 @@ def main_colab_bridge(argv: list[str] | None = None) -> int:
             store = JobStore(args.data_dir)
             runner = ColabBridgeRunner(
                 store,
-                config=ColabBridgeConfig(gpu=args.gpu, poll_interval_seconds=args.poll_interval, colab_config=args.colab_config),
+                config=ColabBridgeConfig(
+                    gpu=args.gpu,
+                    poll_interval_seconds=args.poll_interval,
+                    colab_config=args.colab_config,
+                    enabled_refine_models=tuple(args.enable_refine_model) if args.enable_refine_model is not None else None,
+                ),
             )
             if leftover := load_owned_sessions(args.data_dir):
                 print(f"[splats-colab-bridge] Found {len(leftover)} leftover owned Colab session(s); recovering...", file=sys.stderr, flush=True)
