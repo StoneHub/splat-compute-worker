@@ -183,14 +183,18 @@ def run_doctor(
     py_ok = sys.version_info >= (3, 11)
     py_status = "ok" if sys.version_info >= (3, 12) else ("warn" if py_ok else "fail")
     py_detail = f"Python {py_ver}" if sys.version_info >= (3, 12) else f"Python {py_ver} (Python 3.12+ recommended for google-colab-cli)"
+    install_cmd = (
+        "uv tool install --python 3.13 --with-executables-from google-colab-cli "
+        "'splat-compute-worker[colab] @ git+https://github.com/StoneHub/splat-compute-worker.git'"
+    )
     if not py_ok:
-        next_steps.append("Install Python 3.12 or 3.13 (e.g. `uv tool install --python 3.13 'splat-compute-worker[colab]'`).")
+        next_steps.append(f"Install Python 3.12 or 3.13 (e.g. `{install_cmd}`).")
 
     resolved_bin = resolve_colab_binary(colab_binary)
     colab_ver = probe_colab_version(cmd_runner, colab_binary=colab_binary, colab_config=colab_config) if resolved_bin else None
     bin_ok = resolved_bin is not None
     if not bin_ok:
-        next_steps.append("Install Colab CLI: uv tool install --python 3.13 'splat-compute-worker[colab]'")
+        next_steps.append(f"Install Colab CLI: {install_cmd}")
 
     colab_status = probe_colab_status(cmd_runner, colab_binary=colab_binary, colab_config=colab_config)
     units = colab_status["unitsRemaining"]

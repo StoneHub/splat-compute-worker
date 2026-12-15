@@ -165,12 +165,21 @@ class JobRunner(ABC):
     def on_cancel_requested(self, job_id: str) -> None:
         """Hook for subclasses to interrupt subprocesses or stop remote VMs."""
 
-    def shutdown(self) -> None:
-        """Cancel active jobs cleanly on server exit."""
+    def shutdown(self, *, join_timeout: float = 5.0) -> None:
+        """Cancel active jobs cleanly on server exit and wait briefly for cleanup."""
         with self._lock:
             ids = list(self._cancel_events.keys())
+            threads = list(self._threads.values())
         for jid in ids:
             self.cancel(jid)
+        deadline = time.monotonic() + max(0.0, join_timeout)
+        for thread in threads:
+            if thread is threading.current_thread():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
 
     def _run_wrapper(self, job_id: str, cancel_ev: threading.Event) -> None:
         acquired = False

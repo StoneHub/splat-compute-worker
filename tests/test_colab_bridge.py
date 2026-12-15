@@ -856,3 +856,52 @@ def test_canonical_job_id_rejects_path_like_variants(tmp_path: Path):
         with pytest.raises(ValueError, match="Invalid jobId"):
             store.create_or_get_job({"jobId": bad, "stage": "reconstruct", "attemptId": "a1", "sourceCaptureId": "c1", "files": []})
 
+
+def test_shutdown_during_provisioning_retains_ownership_and_stops_after_new(tmp_path: Path):
+    from splat_compute_worker.colab_bridge import load_owned_sessions
+
+    store = JobStore(tmp_path / "prov-shutdown")
+    _make_job(store, "job-prov")
+    in_new, release_new = threading.Event(), threading.Event()
+    stopped_after_new = {"ok": False}
+
+    def fake_colab(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        sub = args[1] if len(args) > 1 else ""
+        if sub == "new":
+            in_new.set()
+            release_new.wait(timeout=3.0)
+            return subprocess.CompletedProcess(args, 0, "OK", "")
+        if sub == "stop":
+            if release_new.is_set():
+                stopped_after_new["ok"] = True
+                return subprocess.CompletedProcess(args, 0, "stopped", "")
+            return subprocess.CompletedProcess(args, 1, "", "not yet created")
+        if sub == "sessions":
+            return subprocess.CompletedProcess(args, 0, "No active sessions\n", "")
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    runner = ColabBridgeRunner(store, config=ColabBridgeConfig(poll_interval_seconds=0.01), command_runner=fake_colab)
+    runner.start("job-prov")
+    assert in_new.wait(timeout=3.0)
+
+    # Shutdown while `colab new` is still running must NOT clear ownership prematurely.
+    runner.shutdown(join_timeout=0.05)
+    assert len(load_owned_sessions(store.data_dir)) == 1
+
+    # Once `colab new` settles, execute()'s finally block stops the VM and clears ownership.
+    release_new.set()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and load_owned_sessions(store.data_dir):
+        time.sleep(0.02)
+    assert stopped_after_new["ok"] is True
+    assert load_owned_sessions(store.data_dir) == {}
+
+
+def test_damaged_job_manifest_does_not_crash_startup_recovery(tmp_path: Path):
+    data_dir = tmp_path / "damaged"
+    bad_dir = data_dir / "jobs" / "bad-job"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "job.json").write_text(json.dumps({"jobId": "bad-job", "submission": {}, "state": "running"}), encoding="utf-8")
+    store = JobStore(data_dir)
+    assert store.get_job("bad-job") is None
+

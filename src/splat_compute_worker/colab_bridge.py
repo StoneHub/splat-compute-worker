@@ -346,6 +346,7 @@ class ColabBridgeRunner(JobRunner):
         self.config = config or ColabBridgeConfig()
         self._run_cmd = command_runner
         self._active_sessions: dict[str, str] = {}
+        self._provisioning_sessions: set[str] = set()
         self._session_lock = threading.Lock()
         self._status_lock = threading.Lock()
         self._cached_status: dict[str, Any] | None = None
@@ -386,7 +387,8 @@ class ColabBridgeRunner(JobRunner):
         if not available:
             meta["reason"] = (
                 f"Colab CLI binary '{self.config.colab_binary}' not found. "
-                "Install with: uv tool install --python 3.13 'splat-compute-worker[colab]'"
+                "Install with: uv tool install --python 3.13 --with-executables-from google-colab-cli "
+                "'splat-compute-worker[colab] @ git+https://github.com/StoneHub/splat-compute-worker.git'"
             )
         return meta
 
@@ -444,14 +446,15 @@ class ColabBridgeRunner(JobRunner):
                 _save_owned_sessions(self.store.data_dir, sessions)
             self._clear_active_session_locked(session)
 
-    def _mark_session_unresolved(self, session: str, error: str) -> None:
+    def _mark_session_unresolved(self, session: str, error: str, *, clear_active: bool = True) -> None:
         with self._session_lock:
             sessions = load_owned_sessions(self.store.data_dir)
             entry = sessions.get(session) or {"session": session, "gpu": self.config.gpu, "createdAt": utc_now_iso()}
             entry.update(state="unresolved", updatedAt=utc_now_iso(), lastStopError=redact_secrets(error)[:400])
             sessions[session] = entry
             _save_owned_sessions(self.store.data_dir, sessions)
-            self._clear_active_session_locked(session)
+            if clear_active:
+                self._clear_active_session_locked(session)
 
     def _colab(self, *args: str, timeout: int = 300, check: bool = True) -> subprocess.CompletedProcess[str]:
         cmd = _colab_cmd(self.config.colab_binary, self.config.colab_config, *args)
@@ -483,6 +486,16 @@ class ColabBridgeRunner(JobRunner):
 
     def stop_session(self, session: str) -> bool:
         """Stop an owned session (`colab stop -s <session>`), retrying once and confirming removal."""
+        with self._session_lock:
+            is_provisioning = session in self._provisioning_sessions
+        if is_provisioning:
+            # Never clear ownership while `colab new` is still creating the VM; retain on disk
+            # so execute()'s finally block or startup recovery stops it once provisioning settles.
+            self._mark_session_unresolved(
+                session, "session still provisioning during stop request", clear_active=False
+            )
+            return False
+
         last_err = ""
         for _attempt in range(2):
             try:
@@ -495,11 +508,15 @@ class ColabBridgeRunner(JobRunner):
                 return True
             last_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
 
-        if self._session_absent_on_server(session):
+        with self._session_lock:
+            still_provisioning = session in self._provisioning_sessions
+        if not still_provisioning and self._session_absent_on_server(session):
             self._remove_owned_session(session)
             return True
 
-        self._mark_session_unresolved(session, last_err or "colab stop failed")
+        self._mark_session_unresolved(
+            session, last_err or "colab stop failed", clear_active=not still_provisioning
+        )
         return False
 
     def stop_all_sessions(self) -> None:
@@ -527,8 +544,8 @@ class ColabBridgeRunner(JobRunner):
         if session:
             self.stop_session(session)
 
-    def shutdown(self) -> None:
-        super().shutdown()
+    def shutdown(self, *, join_timeout: float = 5.0) -> None:
+        super().shutdown(join_timeout=join_timeout)
         self.stop_all_sessions()
 
     def execute(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
@@ -555,7 +572,13 @@ class ColabBridgeRunner(JobRunner):
                     },
                 },
             )
-            self._colab("new", "-s", session, "--gpu", self.config.gpu, timeout=180)
+            with self._session_lock:
+                self._provisioning_sessions.add(session)
+            try:
+                self._colab("new", "-s", session, "--gpu", self.config.gpu, timeout=180)
+            finally:
+                with self._session_lock:
+                    self._provisioning_sessions.discard(session)
             if cancel_ev.is_set():
                 self._emit_cancelled(job_id, "Cancelled during Colab provisioning")
                 return

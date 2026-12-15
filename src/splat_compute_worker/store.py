@@ -143,20 +143,22 @@ class JobStore:
         for meta_path in sorted(self.jobs_dir.glob("*/job.json")):
             try:
                 rec = JobRecord.from_metadata_dict(json.loads(meta_path.read_text(encoding="utf-8")))
+                if not isinstance(rec.submission, dict) or not rec.submission.get("stage"):
+                    continue
+                self._jobs[rec.job_id] = rec
+                self._conditions[rec.job_id] = threading.Condition(self._lock)
+                if recover_interrupted and rec.state in ("running", "queued"):
+                    msg = "Job interrupted by worker restart"
+                    res = {"status": "interrupted", "message": msg, "artifacts": list(rec.artifacts)}
+                    self.finish_job(
+                        rec.job_id,
+                        "interrupted",
+                        event_payload={"kind": "failed", "phase": "failed", "detail": msg, "result": res},
+                        message=msg,
+                        result=res,
+                    )
             except Exception:
                 continue
-            self._jobs[rec.job_id] = rec
-            self._conditions[rec.job_id] = threading.Condition(self._lock)
-            if recover_interrupted and rec.state in ("running", "queued"):
-                msg = "Job interrupted by worker restart"
-                res = {"status": "interrupted", "message": msg, "artifacts": list(rec.artifacts)}
-                self.finish_job(
-                    rec.job_id,
-                    "interrupted",
-                    event_payload={"kind": "failed", "phase": "failed", "detail": msg, "result": res},
-                    message=msg,
-                    result=res,
-                )
 
     def job_dir(self, job_id: str) -> Path:
         return safe_resolve_under(self.jobs_dir, job_id)
@@ -465,7 +467,7 @@ class JobStore:
         event = dict(event_payload)
         event["sequence"] = seq
         event.setdefault("occurredAt", now)
-        event.setdefault("stage", rec.submission["stage"])
+        event.setdefault("stage", rec.submission.get("stage", "unknown") if isinstance(rec.submission, dict) else "unknown")
 
         line = json.dumps(event, separators=(",", ":")) + "\n"
         with self.events_log_path(rec.job_id).open("a", encoding="utf-8") as handle:
