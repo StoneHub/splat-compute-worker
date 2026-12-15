@@ -8,7 +8,14 @@ import threading
 import time
 from pathlib import Path
 
-from splat_compute_worker.colab_bridge import ColabBridgeConfig, ColabBridgeRunner
+import pytest
+
+from splat_compute_worker import cli
+from splat_compute_worker.colab_bridge import (
+    ColabBridgeConfig,
+    ColabBridgeRunner,
+    redact_secrets,
+)
 from splat_compute_worker.protocol import sha256_bytes
 from splat_compute_worker.store import JobStore
 
@@ -186,4 +193,188 @@ def test_colab_bridge_stops_vm_on_cancel(tmp_path: Path):
     assert rec is not None
     assert rec.state == "cancelled"
     assert any(cmd[1:3] == ["stop", "-s"] for cmd in commands), "colab stop MUST run on cancel"
+
+
+def _run_to_completion(store: JobStore, job_id: str, fake_colab, config: ColabBridgeConfig | None = None) -> object:
+    runner = ColabBridgeRunner(
+        store,
+        config=config or ColabBridgeConfig(gpu="L4", poll_interval_seconds=0.01),
+        command_runner=fake_colab,
+    )
+    runner.start(job_id)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        rec = store.get_job(job_id)
+        if rec and rec.state in ("succeeded", "failed", "cancelled"):
+            return rec
+        time.sleep(0.02)
+    return store.get_job(job_id)
+
+
+def test_colab_upload_dir_created_before_parts(tmp_path: Path):
+    store = JobStore(tmp_path / "bridge-uploaddir")
+    _make_job(store, "colab-job-updir")
+    commands: list[list[str]] = []
+
+    def fake_colab(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        commands.append(list(args))
+        if len(args) > 1 and args[1] == "exec" and "_colab_poll.py" in args[-1]:
+            return subprocess.CompletedProcess(
+                args, 0, 'SPLAT_POLL_JSON:{"events":[{"kind":"finished","phase":"completed","detail":"done"}],"finished":true}', ""
+            )
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    rec = _run_to_completion(store, "colab-job-updir", fake_colab)
+    assert rec is not None and rec.state == "succeeded"
+
+    mkdir_idx: int | None = None
+    first_part_upload: int | None = None
+    for i, cmd in enumerate(commands):
+        if cmd[1:2] == ["exec"] and Path(cmd[-1]).name == "_colab_mkdir_upload.py":
+            assert 'makedirs("/content/upload"' in Path(cmd[-1]).read_text(encoding="utf-8")
+            mkdir_idx = i
+        elif cmd[1:2] == ["upload"] and "inputs.tar.part" in cmd[-1] and first_part_upload is None:
+            first_part_upload = i
+    assert mkdir_idx is not None, "/content/upload must be created before uploading parts"
+    assert first_part_upload is not None
+    assert mkdir_idx < first_part_upload
+    for cmd in commands:
+        if cmd[1:2] == ["upload"] and "inputs.tar.part" in cmd[-1]:
+            assert cmd[-1].startswith("/content/upload/"), f"part uploaded to missing dir: {cmd[-1]}"
+
+
+def test_colab_errors_are_scrubbed_of_tokens(tmp_path: Path):
+    store = JobStore(tmp_path / "bridge-redact")
+    runner = ColabBridgeRunner(
+        store,
+        command_runner=lambda args, timeout: subprocess.CompletedProcess(
+            args,
+            1,
+            "oauth url https://colab.google/x?access_token=ya29.TOPSECRET&x=1",
+            "denied: colab-runtime-proxy-token=abc123 Authorization: Bearer sk-topsecret",
+        ),
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        runner._colab("new", "-s", "s1")
+    message = str(excinfo.value)
+    for secret in ("ya29.TOPSECRET", "abc123", "sk-topsecret"):
+        assert secret not in message, f"leaked secret in error text: {message}"
+    assert message.count("[REDACTED]") >= 3
+
+
+def test_redact_secrets_helper():
+    text = (
+        "colab-runtime-proxy-token=abc Authorization: Bearer xyz "
+        "access_token=ya29.q https://h?token=abc&page=2"
+    )
+    redacted = redact_secrets(text)
+    assert "abc " not in redacted and "xyz" not in redacted and "ya29.q" not in redacted
+    assert "page=2" in redacted  # unrelated query params survive
+
+
+def test_colab_poll_survives_transient_timeout(tmp_path: Path):
+    store = JobStore(tmp_path / "bridge-to-recover")
+    _make_job(store, "colab-job-to1")
+    poll_calls = {"n": 0}
+
+    def flaky_colab(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        if len(args) > 1 and args[1] == "exec" and "_colab_poll.py" in args[-1]:
+            poll_calls["n"] += 1
+            if poll_calls["n"] == 1:
+                raise subprocess.TimeoutExpired(cmd=args, timeout=90)
+            return subprocess.CompletedProcess(
+                args, 0, 'SPLAT_POLL_JSON:{"events":[{"kind":"finished","phase":"completed","detail":"done"}],"finished":true}', ""
+            )
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    rec = _run_to_completion(store, "colab-job-to1", flaky_colab)
+    assert rec is not None and rec.state == "succeeded"
+    assert poll_calls["n"] == 2
+    log = store.events_log_path("colab-job-to1").read_text(encoding="utf-8")
+    assert '"kind":"warning"' in log or '"kind": "warning"' in log
+
+
+def test_colab_poll_fails_after_consecutive_timeouts(tmp_path: Path):
+    store = JobStore(tmp_path / "bridge-to-fail")
+    _make_job(store, "colab-job-to2")
+    poll_calls = {"n": 0}
+    commands: list[list[str]] = []
+
+    def always_timeout(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        commands.append(list(args))
+        if len(args) > 1 and args[1] == "exec" and "_colab_poll.py" in args[-1]:
+            poll_calls["n"] += 1
+            raise subprocess.TimeoutExpired(cmd=args, timeout=90)
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    rec = _run_to_completion(
+        store,
+        "colab-job-to2",
+        always_timeout,
+        config=ColabBridgeConfig(gpu="L4", poll_interval_seconds=0.01, max_poll_timeouts=2),
+    )
+    assert rec is not None and rec.state == "failed"
+    assert poll_calls["n"] == 3  # limit of 2 consecutive timeouts, then fail on the 3rd
+    log = store.events_log_path("colab-job-to2").read_text(encoding="utf-8")
+    assert log.count("Colab poll timed out") >= 2
+    assert any(cmd[1:3] == ["stop", "-s"] for cmd in commands), "colab stop MUST run after poll failure"
+
+
+def test_colab_scripts_are_per_job(tmp_path: Path):
+    store = JobStore(tmp_path / "bridge-iso")
+    _make_job(store, "colab-job-iso")
+    exec_scripts: list[Path] = []
+
+    def fake_colab(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        if len(args) > 1 and args[1] == "exec":
+            exec_scripts.append(Path(args[-1]))
+            if "_colab_poll.py" in args[-1]:
+                return subprocess.CompletedProcess(
+                    args, 0, 'SPLAT_POLL_JSON:{"events":[{"kind":"finished","phase":"completed","detail":"done"}],"finished":true}', ""
+                )
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    rec = _run_to_completion(store, "colab-job-iso", fake_colab)
+    assert rec is not None and rec.state == "succeeded"
+    job_dir = store.job_dir("colab-job-iso").resolve()
+    assert exec_scripts, "expected exec scripts to run"
+    poll_scripts = [p for p in exec_scripts if p.name == "_colab_poll.py"]
+    trigger_scripts = [p for p in exec_scripts if p.name == "_colab_start_trigger.py"]
+    assert poll_scripts and trigger_scripts
+    for script in poll_scripts + trigger_scripts:
+        assert script.resolve().parent == job_dir, f"script escaped per-job dir: {script}"
+    assert not (store.data_dir / "_colab_poll.py").exists()
+    assert not (store.data_dir / "_colab_start_trigger.py").exists()
+
+
+def test_colab_config_passed_before_subcommand(tmp_path: Path):
+    store = JobStore(tmp_path / "bridge-cfg")
+    seen: list[list[str]] = []
+
+    def fake(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        seen.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "OK", "")
+
+    runner = ColabBridgeRunner(
+        store,
+        config=ColabBridgeConfig(colab_config="/opt/colab.json"),
+        command_runner=fake,
+    )
+    runner._colab("stop", "-s", "s1", timeout=5, check=False)
+    assert seen[0] == ["colab", "--config", "/opt/colab.json", "stop", "-s", "s1"]
+
+
+def test_cli_passes_colab_config(monkeypatch, tmp_path: Path):
+    captured: dict[str, ColabBridgeRunner] = {}
+
+    def fake_serve(host: str, port: int, data_dir: Path, token: str, runner: ColabBridgeRunner, banner: str) -> int:
+        captured["runner"] = runner
+        return 0
+
+    monkeypatch.setattr(cli, "_serve", fake_serve)
+    rc = cli.main_colab_bridge(
+        ["--no-auth", "--data-dir", str(tmp_path / "cli-data"), "--colab-config", "/opt/colab.json"]
+    )
+    assert rc == 0
+    assert captured["runner"].config.colab_config == "/opt/colab.json"
 

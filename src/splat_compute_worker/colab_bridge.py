@@ -15,6 +15,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -40,6 +41,20 @@ GPU_HOURLY_RATES_ESTIMATE = {
     "H100": 15.00,
 }
 
+_SECRET_PATTERNS = (
+    re.compile(r"colab-runtime-proxy-token=[^\s&\"']+"),
+    re.compile(r"(Authorization:\s*Bearer\s+)\S+", re.IGNORECASE),
+    re.compile(r"\b(?:access_token|token)=[^&\s\"']+"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Strip proxy/auth/OAuth tokens from CLI output before it reaches events or logs."""
+    text = _SECRET_PATTERNS[0].sub("colab-runtime-proxy-token=[REDACTED]", text)
+    text = _SECRET_PATTERNS[1].sub(r"\1[REDACTED]", text)
+    text = _SECRET_PATTERNS[2].sub("[REDACTED]", text)
+    return text
+
 
 def default_colab_command_runner(args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
@@ -63,6 +78,8 @@ class ColabBridgeConfig:
     poll_interval_seconds: float = 4.0
     upload_part_bytes: int = DEFAULT_COLAB_UPLOAD_PART_BYTES
     keep_session_idle_seconds: float = 0.0  # 0 = always stop immediately after job finishes
+    colab_config: str | None = None  # optional path passed to `colab --config <path>`
+    max_poll_timeouts: int = 6  # consecutive `colab exec` poll timeouts tolerated before failing
 
 
 class ColabBridgeRunner(JobRunner):
@@ -108,12 +125,16 @@ class ColabBridgeRunner(JobRunner):
         return f"splat-{cleaned}"
 
     def _colab(self, *args: str, timeout: int = 300, check: bool = True) -> subprocess.CompletedProcess[str]:
-        cmd = [self.config.colab_binary, *args]
+        cmd = [self.config.colab_binary]
+        if self.config.colab_config:
+            cmd += ["--config", self.config.colab_config]
+        cmd += list(args)
         proc = self._run_cmd(cmd, timeout)
         if check and proc.returncode != 0:
             raise RuntimeError(
                 f"Colab command failed ({proc.returncode}): {' '.join(cmd)}\n"
-                f"stderr: {proc.stderr.strip()}\nstdout: {proc.stdout.strip()}"
+                f"stderr: {redact_secrets(proc.stderr.strip())}\n"
+                f"stdout: {redact_secrets(proc.stdout.strip())}"
             )
         return proc
 
@@ -181,9 +202,10 @@ class ColabBridgeRunner(JobRunner):
             # Start detached remote worker script so polling never re-runs the job.
             launch_script = self._write_remote_launcher(rec)
             self._colab("upload", "-s", session, str(launch_script), "/content/run_splat_job.py", timeout=60)
-            self._colab("exec", "-s", session, "--timeout", "120", "-f", str(self._write_start_trigger()), timeout=150)
+            self._colab("exec", "-s", session, "--timeout", "120", "-f", str(self._write_start_trigger(job_id)), timeout=150)
 
             # Poll remote events.jsonl and pull preview artifacts incrementally.
+            consecutive_poll_timeouts = 0
             seen_remote_lines = 0
             pulled_artifacts: set[str] = set()
             final_state: str | None = None
@@ -196,24 +218,45 @@ class ColabBridgeRunner(JobRunner):
                 elapsed_hours = (time.monotonic() - t0) / 3600.0
                 units_used = round(elapsed_hours * rate, 3)
 
-                poll_proc = self._colab(
-                    "exec",
-                    "-s",
-                    session,
-                    "--timeout",
-                    "60",
-                    "-f",
-                    str(self._write_poll_script(seen_remote_lines)),
-                    timeout=90,
-                    check=False,
-                )
+                try:
+                    poll_proc = self._colab(
+                        "exec",
+                        "-s",
+                        session,
+                        "--timeout",
+                        "60",
+                        "-f",
+                        str(self._write_poll_script(job_id, seen_remote_lines)),
+                        timeout=90,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    # gsplat CUDA JIT compilation can starve the exec channel for minutes.
+                    consecutive_poll_timeouts += 1
+                    if consecutive_poll_timeouts > self.config.max_poll_timeouts:
+                        raise RuntimeError(
+                            f"Colab poll timed out {consecutive_poll_timeouts} consecutive times"
+                        )
+                    self.store.append_event(
+                        job_id,
+                        {
+                            "kind": "warning",
+                            "phase": "running",
+                            "detail": (
+                                f"Colab poll timed out "
+                                f"({consecutive_poll_timeouts}/{self.config.max_poll_timeouts + 1}); retrying"
+                            ),
+                        },
+                    )
+                    continue
+                consecutive_poll_timeouts = 0
                 if poll_proc.returncode != 0:
                     self.store.append_event(
                         job_id,
                         {
                             "kind": "warning",
                             "phase": "running",
-                            "detail": f"Colab poll hiccup: {poll_proc.stderr.strip()[:200]}",
+                            "detail": f"Colab poll hiccup: {redact_secrets(poll_proc.stderr.strip())[:200]}",
                         },
                     )
                     continue
@@ -278,6 +321,13 @@ class ColabBridgeRunner(JobRunner):
 
     def _upload_job_payload(self, rec: JobRecord, session: str, cancel_ev: threading.Event) -> None:
         job_id = rec.job_id
+        # Fresh Colab VMs 500 when uploading into a missing /content/upload; create it first.
+        mkdir_script = self.store.job_dir(job_id) / "_colab_mkdir_upload.py"
+        mkdir_script.write_text(
+            'import os\nos.makedirs("/content/upload", exist_ok=True)\nprint("UPLOAD_DIR_OK")\n',
+            encoding="utf-8",
+        )
+        self._colab("exec", "-s", session, "--timeout", "30", "-f", str(mkdir_script), timeout=60)
         with tempfile.TemporaryDirectory(prefix=f"colab-up-{job_id[:8]}-") as tmp:
             tmp_dir = Path(tmp)
             tar_path = tmp_dir / "inputs.tar"
@@ -374,8 +424,9 @@ print("UNPACK_OK")
         script_path.write_text(payload_src, encoding="utf-8")
         return script_path
 
-    def _write_start_trigger(self) -> Path:
-        p = self.store.data_dir / "_colab_start_trigger.py"
+    def _write_start_trigger(self, job_id: str) -> Path:
+        # Per-job path so concurrent jobs never overwrite each other's scripts.
+        p = self.store.job_dir(job_id) / "_colab_start_trigger.py"
         p.write_text(
             """import os, subprocess
 os.makedirs("/content/job_out", exist_ok=True)
@@ -391,8 +442,9 @@ print("LAUNCHED")
         )
         return p
 
-    def _write_poll_script(self, offset_lines: int) -> Path:
-        p = self.store.data_dir / "_colab_poll.py"
+    def _write_poll_script(self, job_id: str, offset_lines: int) -> Path:
+        # Per-job path so concurrent jobs never overwrite each other's scripts.
+        p = self.store.job_dir(job_id) / "_colab_poll.py"
         p.write_text(
             f"""import json, os
 ev_path = "/content/job_out/events.jsonl"

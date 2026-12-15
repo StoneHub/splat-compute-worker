@@ -352,3 +352,77 @@ def test_sparse_points_to_sh0_preview_ply(tmp_path: Path):
     first_vertex = struct.unpack("<14f", payload[:56])
     assert first_vertex[0:3] == (0.0, 0.0, 0.0)
     assert abs(first_vertex[10] - 1.0) < 1e-6  # unit quaternion w=1
+
+
+class _FakePycolmap:
+    """Minimal pycolmap stand-in asserting the 4.x reader_options call shape."""
+
+    class CameraMode:
+        SINGLE = 1
+        AUTO = 2
+
+    class ImageReaderOptions:
+        def __init__(self, camera_model: str) -> None:
+            self.camera_model = camera_model
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def extract_features(self, db, images, *, camera_mode, reader_options, **kwargs):
+        self.calls.append(
+            {"db": db, "images": images, "camera_mode": camera_mode, "reader_options": reader_options, **kwargs}
+        )
+        return "db"
+
+
+def test_local_runner_extract_features_uses_image_reader_options():
+    from splat_compute_worker.runners import extract_features_compat
+
+    fake = _FakePycolmap()
+    extract_features_compat(
+        fake, Path("/work/db"), Path("/imgs"), camera_mode=fake.CameraMode.SINGLE, camera_model="SIMPLE_RADIAL"
+    )
+    call = fake.calls[0]
+    assert call["db"] == "/work/db"
+    assert call["images"] == "/imgs"
+    assert isinstance(call["reader_options"], _FakePycolmap.ImageReaderOptions)
+    assert call["reader_options"].camera_model == "SIMPLE_RADIAL"
+
+
+def test_remote_payload_extract_features_compat_forwards_device():
+    from splat_compute_worker import remote_payload
+
+    fake = _FakePycolmap()
+    remote_payload.extract_features_compat(
+        fake, "/db", "/imgs", camera_mode=2, camera_model="OPENCV", device="cuda"
+    )
+    call = fake.calls[0]
+    assert call["reader_options"].camera_model == "OPENCV"
+    assert call["device"] == "cuda"
+
+    remote_payload.extract_features_compat(fake, "/db", "/imgs", camera_mode=2, camera_model="PINHOLE")
+    assert "device" not in fake.calls[1]
+
+
+def test_remote_payload_ensure_packages_import_mapping(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    from splat_compute_worker import remote_payload
+
+    monkeypatch.setattr(remote_payload, "OUT_DIR", tmp_path / "job_out")
+    monkeypatch.setattr(remote_payload, "EVENTS_PATH", tmp_path / "events.jsonl")
+    install_calls: list[list[str]] = []
+    monkeypatch.setattr(remote_payload.subprocess, "check_call", lambda cmd: install_calls.append(list(cmd)))
+    monkeypatch.setitem(sys.modules, "pycolmap", types.SimpleNamespace())  # pycolmap-cuda12 satisfied
+    monkeypatch.setitem(sys.modules, "PIL", types.SimpleNamespace())  # pillow satisfied
+    monkeypatch.setitem(sys.modules, "pytorch_msssim", None)  # import of None raises ImportError
+
+    remote_payload.ensure_packages(["pycolmap-cuda12", "pillow", "pytorch-msssim"])
+
+    flat = [arg for call in install_calls for arg in call]
+    assert "pytorch-msssim" in flat
+    assert "pycolmap-cuda12" not in flat
+    assert "pillow" not in flat
+    events = remote_payload.EVENTS_PATH.read_text(encoding="utf-8").splitlines()
+    assert any("gsplat CUDA kernels compile on first use" in line for line in events)

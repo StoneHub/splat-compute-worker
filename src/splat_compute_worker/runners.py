@@ -592,9 +592,10 @@ class LocalCUDARunner(JobRunner):
             self._emit_cancelled(job_id, "Cancelled before feature extraction")
             return
 
-        pycolmap.extract_features(
-            str(db_path),
-            str(images_dir),
+        extract_features_compat(
+            pycolmap,
+            db_path,
+            images_dir,
             camera_mode=pycolmap.CameraMode.SINGLE if single_camera else pycolmap.CameraMode.AUTO,
             camera_model=camera_model,
         )
@@ -1036,3 +1037,17 @@ def _camera_intrinsics(cam: Any, width: int, height: int) -> tuple[float, float,
     if len(p) >= 4:
         return float(p[0]), float(p[1]), float(p[2]), float(p[3])
     return float(max(width, height)), float(max(width, height)), width / 2.0, height / 2.0
+
+
+def extract_features_compat(pycolmap: Any, db_path: Any, image_path: Any, *, camera_mode: Any, camera_model: str) -> Any:
+    """Call pycolmap.extract_features across 4.x versions.
+
+    pycolmap 4.2.x removed the direct `camera_model` kwarg; the camera model must go
+    through `ImageReaderOptions`, which older 4.x releases also accept.
+    """
+    return pycolmap.extract_features(
+        str(db_path),
+        str(image_path),
+        camera_mode=camera_mode,
+        reader_options=pycolmap.ImageReaderOptions(camera_model=camera_model),
+    )
