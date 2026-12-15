@@ -180,14 +180,56 @@ def _import_difix_runtime_components() -> dict[str, Any]:
     if not hasattr(peft, "LoraConfig"):
         raise ImportError("peft.LoraConfig is required by nvidia/difix_ref custom VAE")
 
-    # Verify legacy diffusers UNet modules required by nvidia/difix_ref custom UNet (removed in diffusers >=0.35/0.43).
-    for legacy_mod in ("diffusers.models.unet_2d_condition", "diffusers.models.unet_2d_blocks"):
+    import einops
+
+    if not hasattr(einops, "rearrange"):
+        raise ImportError("einops.rearrange is required by nvidia/difix_ref custom UNet")
+
+    # Bridge diffusers 0.29..0.43+ layout/mixin renames for nvidia/difix_ref custom UNet & VAE (authored on 0.25.1).
+    try:
+        importlib.import_module("diffusers.models.unet_2d_blocks")
+    except ImportError as exc:
         try:
-            importlib.import_module(legacy_mod)
-        except ImportError as exc:
+            sys.modules["diffusers.models.unet_2d_blocks"] = importlib.import_module(
+                "diffusers.models.unets.unet_2d_blocks"
+            )
+        except ImportError:
             raise ImportError(
-                f"{legacy_mod} is required by nvidia/difix_ref custom UNet (pin diffusers>=0.29.0,<0.33.0)"
+                "diffusers.models.unet_2d_blocks (or diffusers.models.unets.unet_2d_blocks) is required by nvidia/difix_ref custom UNet"
             ) from exc
+
+    try:
+        importlib.import_module("diffusers.models.unet_2d_condition")
+    except ImportError:
+        try:
+            sys.modules["diffusers.models.unet_2d_condition"] = importlib.import_module(
+                "diffusers.models.unets.unet_2d_condition"
+            )
+        except ImportError:
+            pass
+
+    try:
+        loaders_mod = importlib.import_module("diffusers.loaders")
+        if not hasattr(loaders_mod, "FromOriginalVAEMixin"):
+            mixin_bases = tuple(
+                c
+                for c in (
+                    getattr(loaders_mod, "FromOriginalModelMixin", None),
+                    getattr(loaders_mod, "PeftAdapterMixin", None),
+                )
+                if isinstance(c, type)
+            ) or (object,)
+            setattr(loaders_mod, "FromOriginalVAEMixin", type("FromOriginalVAEMixin", mixin_bases, {}))
+    except ImportError:
+        pass
+
+    try:
+        emb_mod = importlib.import_module("diffusers.models.embeddings")
+        if not hasattr(emb_mod, "PositionNet"):
+            fallback_pos = getattr(emb_mod, "GLIGENTextBoundingboxProjection", None) or type("PositionNet", (), {})
+            setattr(emb_mod, "PositionNet", fallback_pos)
+    except ImportError:
+        pass
 
     pipeline_output_cls: Any = None
     try:

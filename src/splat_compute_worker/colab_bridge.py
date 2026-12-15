@@ -604,7 +604,16 @@ class ColabBridgeRunner(JobRunner):
 
             # Start detached remote worker script so polling never re-runs the job.
             launch_script = self._write_remote_launcher(rec)
-            self._colab("upload", "-s", session, str(launch_script), "/content/run_splat_job.py", timeout=60)
+            self._colab_transfer_retry(
+                job_id,
+                session,
+                "upload",
+                str(launch_script),
+                "/content/run_splat_job.py",
+                timeout=60,
+                attempts=3,
+                cancel_ev=cancel_ev,
+            )
             self._colab_exec_retry(
                 job_id, session, self._write_start_trigger(job_id),
                 remote_timeout=120, local_timeout=150, attempts=2, cancel_ev=cancel_ev,
@@ -790,6 +799,41 @@ class ColabBridgeRunner(JobRunner):
         assert last_exc is not None
         raise last_exc
 
+    def _colab_transfer_retry(
+        self,
+        job_id: str,
+        session: str,
+        direction: str,
+        src: str,
+        dst: str,
+        *,
+        timeout: int = 180,
+        attempts: int = 3,
+        cancel_ev: threading.Event | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run `colab upload` / `colab download` with retries for transient Colab proxy resets."""
+        last_exc: Exception | None = None
+        for attempt in range(1, max(1, attempts) + 1):
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise RuntimeError(f"Cancelled before Colab {direction}")
+            try:
+                return self._colab(direction, "-s", session, src, dst, timeout=timeout)
+            except (subprocess.TimeoutExpired, RuntimeError) as exc:
+                last_exc = exc
+                if attempt >= attempts or (cancel_ev is not None and cancel_ev.is_set()):
+                    raise
+                self.store.append_event(
+                    job_id,
+                    {
+                        "kind": "warning",
+                        "phase": "uploading" if direction == "upload" else "exporting",
+                        "detail": f"Colab {direction} hiccup (retry {attempt + 1}/{attempts})...",
+                    },
+                )
+                time.sleep(min(3.0, self.config.poll_interval_seconds))
+        assert last_exc is not None
+        raise last_exc
+
     def _upload_job_payload(self, rec: JobRecord, session: str, cancel_ev: threading.Event) -> None:
         job_id = rec.job_id
         # Fresh Colab VMs 500 when uploading into a missing /content/upload; create it first.
@@ -836,13 +880,15 @@ class ColabBridgeRunner(JobRunner):
             for idx, part in enumerate(parts, start=1):
                 if cancel_ev.is_set():
                     return
-                self._colab(
-                    "upload",
-                    "-s",
+                self._colab_transfer_retry(
+                    job_id,
                     session,
+                    "upload",
                     str(part),
                     f"/content/upload/{part.name}",
                     timeout=180,
+                    attempts=3,
+                    cancel_ev=cancel_ev,
                 )
                 sent_bytes += part.stat().st_size
                 self.store.append_event(
@@ -890,7 +936,15 @@ print("UNPACK_OK")
         art_dir = self.store.artifacts_dir(job_id)
         label = Path(remote_art["label"]).name
         local_path = art_dir / label
-        self._colab("download", "-s", session, remote_art["remotePath"], str(local_path), timeout=300)
+        self._colab_transfer_retry(
+            job_id,
+            session,
+            "download",
+            remote_art["remotePath"],
+            str(local_path),
+            timeout=300,
+            attempts=3,
+        )
         return self.store.register_artifact(
             job_id,
             kind=remote_art["kind"],
