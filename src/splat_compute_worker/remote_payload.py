@@ -62,8 +62,12 @@ def query_gpu() -> dict[str, Any]:
 
 
 def ensure_packages(pkgs: list[str]) -> None:
+    # Distribution name -> importable module name for the packages we install on Colab.
+    import_names = {"pycolmap-cuda12": "pycolmap", "pillow": "PIL", "pytorch-msssim": "pytorch_msssim"}
     missing = []
-    for mod, pkg in [(p.split("==")[0].replace("-", "_"), p) for p in pkgs]:
+    for pkg in pkgs:
+        base = pkg.split("==")[0]
+        mod = import_names.get(base.lower(), base.replace("-", "_"))
         try:
             __import__(mod)
         except ImportError:
@@ -71,6 +75,33 @@ def ensure_packages(pkgs: list[str]) -> None:
     if missing:
         emit({"kind": "loading", "phase": "loading", "detail": f"Installing {', '.join(missing)}"})
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
+        emit({"kind": "loading", "phase": "loading", "detail": "Packages installed; gsplat CUDA kernels compile on first use"})
+
+
+def extract_features_compat(pycolmap: Any, db_path: Any, image_path: Any, *, camera_mode: Any, camera_model: str, device: Any = None) -> Any:
+    """pycolmap 4.2.x removed the direct camera_model kwarg; pass it via ImageReaderOptions."""
+    kwargs: dict[str, Any] = {}
+    if device is not None:
+        kwargs["device"] = device
+    return pycolmap.extract_features(
+        str(db_path),
+        str(image_path),
+        camera_mode=camera_mode,
+        reader_options=pycolmap.ImageReaderOptions(camera_model=camera_model),
+        **kwargs,
+    )
+
+
+def _sh0_ply_header(count: int) -> bytes:
+    return (
+        f"ply\nformat binary_little_endian 1.0\nelement vertex {count}\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
 
 
 def write_sh0_ply(path: Path, means: Any, scales: Any, quats: Any, opacities: Any, sh0: Any, max_splats: int) -> None:
@@ -95,25 +126,40 @@ def write_sh0_ply(path: Path, means: Any, scales: Any, quats: Any, opacities: An
     packed[:, 7:10] = s[idx]
     packed[:, 10:14] = q_sel
 
-    header = (
-        f"ply\nformat binary_little_endian 1.0\nelement vertex {idx.shape[0]}\n"
-        "property float x\nproperty float y\nproperty float z\n"
-        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
-        "property float opacity\n"
-        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
-        "end_header\n"
-    ).encode("ascii")
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as handle:
-        handle.write(header)
+        handle.write(_sh0_ply_header(idx.shape[0]))
+        handle.write(packed.tobytes())
+    tmp.replace(path)
+
+
+def write_sparse_snapshot_ply(path: Path, pts: Any, max_points: int = 120_000) -> None:
+    """Compact SH0 PLY of COLMAP sparse points. pts: (N, 6) float array x, y, z, r, g, b (0..255)."""
+    import numpy as np
+
+    if pts.shape[0] > max_points:
+        pts = pts[:: max(1, pts.shape[0] // max_points)][:max_points]
+    xyz = pts[:, :3].astype(np.float32)
+    diag = float(np.linalg.norm(xyz.max(0) - xyz.min(0))) if pts.shape[0] else 1.0
+    log_scale = math.log(max(1e-4, diag * 0.0028))
+    dc = (pts[:, 3:6].astype(np.float32) / 255.0 - 0.5) / SH_C0
+    packed = np.empty((xyz.shape[0], 14), dtype="<f4")
+    packed[:, 0:3] = xyz
+    packed[:, 3:6] = dc
+    packed[:, 6] = 2.2  # opacity logit, sigmoid ~= 0.90
+    packed[:, 7:10] = log_scale
+    packed[:, 10:14] = (1.0, 0.0, 0.0, 0.0)  # identity quaternion (w, x, y, z)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("wb") as handle:
+        handle.write(_sh0_ply_header(xyz.shape[0]))
         handle.write(packed.tobytes())
     tmp.replace(path)
 
 
 def run_reconstruct(submission: dict[str, Any]) -> None:
-    ensure_packages(["pycolmap-cuda12"])
+    ensure_packages(["pycolmap-cuda12", "numpy"])
     import sqlite3
+    import numpy as np
     import pycolmap
 
     cfg = submission["reconstructionConfig"]
@@ -127,9 +173,10 @@ def run_reconstruct(submission: dict[str, Any]) -> None:
 
     device = pycolmap.Device.cuda if getattr(pycolmap, "has_cuda", False) and hasattr(pycolmap, "Device") else pycolmap.Device.auto
     emit({"kind": "progress", "phase": "reconstructing", "subphase": "extract", "detail": "Extracting SIFT features on GPU", "current": 0, "total": 3, "gpu": query_gpu()})
-    pycolmap.extract_features(
-        str(db_path),
-        str(images_dir),
+    extract_features_compat(
+        pycolmap,
+        db_path,
+        images_dir,
         camera_mode=pycolmap.CameraMode.SINGLE if cfg.get("singleCamera", True) else pycolmap.CameraMode.AUTO,
         camera_model=str(cfg.get("cameraModel", "SIMPLE_RADIAL")),
         device=device,
@@ -175,6 +222,22 @@ def run_reconstruct(submission: dict[str, Any]) -> None:
     best.write_binary(str(best_dir))
     best.write_text(str(best_dir))
 
+    if best.num_points3D() > 0:
+        pts = np.array([[*p.xyz, *p.color] for p in best.points3D.values()], dtype=np.float32)
+        snap_path = OUT_DIR / "sparse_preview.ply"
+        write_sparse_snapshot_ply(snap_path, pts)
+        emit({
+            "kind": "artifact",
+            "phase": "exporting",
+            "detail": f"Sparse point preview ready ({pts.shape[0]} pts)",
+            "remoteArtifact": {
+                "kind": "sparse-snapshot",
+                "label": "sparse_preview.ply",
+                "remotePath": str(snap_path),
+                "contentType": "application/octet-stream",
+            },
+        })
+
     bundle = OUT_DIR / "reconstruction-bundle.tar"
     with tarfile.open(bundle, "w") as tar:
         tar.add(best_dir, arcname=f"sparse/{best_id}")
@@ -197,12 +260,42 @@ def run_reconstruct(submission: dict[str, Any]) -> None:
     })
 
 
+def _safe_extract_tar(tar_path: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    dest_root = dest.resolve()
+    with tarfile.open(tar_path, "r:*") as tar:
+        members = tar.getmembers()
+        if len(members) > 50_000:
+            raise ValueError("Reconstruction archive exceeds maximum member count")
+        for member in members:
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Unsupported tar entry type: {member.name!r}")
+            target = (dest_root / member.name).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise ValueError(f"Unsafe tar path escapes destination: {member.name!r}")
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(dest_root, filter="data")
+        else:
+            tar.extractall(dest_root, members=members)
+
+
+def _safe_image_path(root: Path, rel_name: str) -> Path | None:
+    candidate = (root / rel_name).resolve()
+    resolved_root = root.resolve()
+    if candidate == resolved_root or resolved_root not in candidate.parents:
+        raise ValueError(f"COLMAP image path escapes capture root: {rel_name!r}")
+    return candidate if candidate.is_file() else None
+
+
 def run_train(submission: dict[str, Any]) -> None:
     ensure_packages(["pycolmap", "gsplat", "pytorch-msssim", "pillow"])
     import numpy as np
     import pycolmap
     import torch
     import torch.nn.functional as F
+    if torch.cuda.is_available() and "TORCH_CUDA_ARCH_LIST" not in os.environ:
+        major, minor = torch.cuda.get_device_capability(0)
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
     from gsplat import MCMCStrategy, export_splats, rasterization
     from PIL import Image
     from pytorch_msssim import ssim
@@ -212,37 +305,77 @@ def run_train(submission: dict[str, Any]) -> None:
     cap = int(cfg.get("maxSplats", 3_000_000))
     preview_interval = max(250, int(cfg.get("previewIntervalSteps", 1000)))
     preview_max_splats = int(cfg.get("previewMaxSplats", 100_000))
+    render_interval = max(100, int(cfg.get("previewRenderIntervalSteps", 500)))
+    max_res = int(cfg.get("maxResolution", 0) or 0)
 
     recon_dir = INPUT_DIR / "reconstruction"
     for tar_path in recon_dir.rglob("*.tar"):
-        with tarfile.open(tar_path, "r:*") as tar:
-            tar.extractall(recon_dir / "_extracted")
+        _safe_extract_tar(tar_path, recon_dir / "_extracted")
     cam_file = next(recon_dir.rglob("cameras.bin"), None) or next(recon_dir.rglob("cameras.txt"), None)
     if cam_file is None:
         raise FileNotFoundError("Missing COLMAP sparse model in reconstruction inputs")
 
     model = pycolmap.Reconstruction(str(cam_file.parent))
     images_dir = INPUT_DIR / "capture"
+    for img in model.images.values():
+        _safe_image_path(images_dir, img.name)
+
+    # gsplat needs pinhole cameras: undistort radial/opencv models into a temporary dataset.
+    def _is_pinhole(cam: Any) -> bool:
+        m = str(cam.model).upper()
+        return m.endswith("PINHOLE") and "RADIAL" not in m and "OPENCV" not in m and "FISHEYE" not in m
+
+    if any(not _is_pinhole(c) for c in model.cameras.values()) and hasattr(pycolmap, "undistort_images"):
+        und_dir = OUT_DIR / "undistorted"
+        try:
+            pycolmap.undistort_images(str(und_dir), str(cam_file.parent), str(images_dir))
+            und_cam = next(und_dir.rglob("cameras.bin"), None) or next(und_dir.rglob("cameras.txt"), None)
+            und_model = pycolmap.Reconstruction(str(und_cam.parent)) if und_cam else None
+            und_images_dir = und_dir / "images"
+            if und_model is not None and und_model.num_reg_images() > 0 and und_images_dir.is_dir():
+                model = und_model
+                images_dir = und_images_dir
+                emit({"kind": "progress", "phase": "training", "subphase": "undistort", "detail": "Undistorted cameras to pinhole"})
+            else:
+                emit({"kind": "warning", "phase": "training", "detail": "Undistortion returned no images; training with original cameras"})
+        except Exception as exc:
+            emit({"kind": "warning", "phase": "training", "detail": f"Undistortion failed ({exc}); training with original cameras"})
+
+    def cam_intrinsics(cam: Any, w: int, h: int) -> tuple[float, float, float, float]:
+        p = list(cam.params)
+        name = str(cam.model).upper()
+        if "SIMPLE" in name or "RADIAL" in name:
+            return float(p[0]), float(p[0]), float(p[1]), float(p[2])
+        if len(p) >= 4:
+            return float(p[0]), float(p[1]), float(p[2]), float(p[3])
+        return float(max(w, h)), float(max(w, h)), w / 2.0, h / 2.0
+
     frames = []
     for img in sorted(model.images.values(), key=lambda x: x.name):
-        p = images_dir / img.name
-        if not p.is_file():
+        p = _safe_image_path(images_dir, img.name)
+        if p is None:
             continue
         cam = model.cameras[img.camera_id]
         pil = Image.open(p).convert("RGB")
         w, h = pil.size
+        fx, fy, cx, cy = cam_intrinsics(cam, w, h)
+        if max_res > 0 and max(w, h) > max_res:
+            scale = max_res / max(w, h)
+            w, h = max(1, round(w * scale)), max(1, round(h * scale))
+            pil = pil.resize((w, h), Image.BILINEAR)
+            fx, fy, cx, cy = fx * scale, fy * scale, cx * scale, cy * scale
         arr = torch.from_numpy(np.array(pil, dtype=np.uint8)).cuda()
-        cp = list(cam.params)
-        fx = float(cp[0])
-        fy = float(cp[1] if len(cp) >= 4 and "SIMPLE" not in str(cam.model).upper() else cp[0])
-        cx = float(cp[2] if len(cp) >= 4 and "SIMPLE" not in str(cam.model).upper() else cp[1])
-        cy = float(cp[3] if len(cp) >= 4 and "SIMPLE" not in str(cam.model).upper() else cp[2])
         K = torch.tensor([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=torch.float32, device="cuda")
         pose = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
         w2c = torch.eye(4, dtype=torch.float32, device="cuda")
         w2c[:3, :3] = torch.from_numpy(pose.rotation.matrix()).float()
         w2c[:3, 3] = torch.from_numpy(pose.translation).float()
         frames.append({"name": img.name, "img": arr, "K": K, "w2c": w2c, "w": w, "h": h})
+
+    if not frames:
+        raise RuntimeError("No training images matched the reconstruction model")
+    if model.num_points3D() == 0:
+        raise RuntimeError("Reconstruction model contains zero 3D sparse points")
 
     centers = torch.stack([-(f["w2c"][:3, :3].T @ f["w2c"][:3, 3]) for f in frames])
     norm_scale = 1.0 / max(1e-4, float((centers - centers.mean(0)).norm(dim=1).median()))
@@ -301,11 +434,13 @@ def run_train(submission: dict[str, Any]) -> None:
 
         if step % 250 == 0 or step == iters - 1:
             elapsed = max(0.01, time.monotonic() - t0)
+            mse = float(((renders[0].clamp(0, 1) - gt[0]) ** 2).mean())
+            psnr = round(-10.0 * math.log10(max(mse, 1e-8)), 2)
             emit({
                 "kind": "progress",
                 "phase": "training",
                 "subphase": "gsplat",
-                "detail": f"Step {step + 1} / {iters} · loss {float(loss):.4f}",
+                "detail": f"Step {step + 1} / {iters} · loss {float(loss):.4f} · PSNR {psnr} dB",
                 "current": step + 1,
                 "total": iters,
                 "training": {
@@ -317,8 +452,34 @@ def run_train(submission: dict[str, Any]) -> None:
                     "stepsPerSecond": round((step + 1) / elapsed, 2),
                     "elapsedSeconds": round(elapsed, 1),
                     "loss": round(float(loss), 4),
+                    "psnr": psnr,
                 },
                 "gpu": query_gpu(),
+            })
+
+        # Truthful `previewRenders`: emit a JPEG from the rendered frame on the preview
+        # render cadence, and always at least once (final step).
+        if ((step + 1) % render_interval == 0 and (step + 1) < iters) or step == iters - 1:
+            img_out = renders[0].clamp(0, 1)
+            mse_r = float(((img_out - gt[0]) ** 2).mean())
+            psnr_r = round(-10.0 * math.log10(max(mse_r, 1e-8)), 2)
+            render_path = OUT_DIR / f"render_step_{step + 1:06d}.jpg"
+            pil_out = Image.fromarray((img_out * 255.0).to(torch.uint8).cpu().numpy())
+            pil_out.thumbnail((960, 960))
+            pil_out.save(render_path, quality=85)
+            emit({
+                "kind": "artifact",
+                "phase": "training",
+                "detail": f"Preview render at step {step + 1} (PSNR {psnr_r} dB)",
+                "remoteArtifact": {
+                    "kind": "preview-render",
+                    "label": render_path.name,
+                    "remotePath": str(render_path),
+                    "contentType": "image/jpeg",
+                    "step": step + 1,
+                    "cameraName": fr["name"],
+                    "psnr": psnr_r,
+                },
             })
 
         if (step + 1) % preview_interval == 0 and (step + 1) < iters:

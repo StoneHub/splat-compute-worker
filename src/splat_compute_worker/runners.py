@@ -592,9 +592,10 @@ class LocalCUDARunner(JobRunner):
             self._emit_cancelled(job_id, "Cancelled before feature extraction")
             return
 
-        pycolmap.extract_features(
-            str(db_path),
-            str(images_dir),
+        extract_features_compat(
+            pycolmap,
+            db_path,
+            images_dir,
             camera_mode=pycolmap.CameraMode.SINGLE if single_camera else pycolmap.CameraMode.AUTO,
             camera_model=camera_model,
         )
@@ -740,8 +741,11 @@ class LocalCUDARunner(JobRunner):
         model = pycolmap.Reconstruction(str(sparse_dir))
 
         frames = []
+        images_root = images_dir.resolve()
         for img in sorted(model.images.values(), key=lambda x: x.name):
-            img_path = images_dir / img.name
+            img_path = (images_root / img.name).resolve()
+            if img_path == images_root or images_root not in img_path.parents:
+                raise ValueError(f"COLMAP image path escapes capture root: {img.name!r}")
             if not img_path.is_file():
                 continue
             cam = model.cameras[img.camera_id]
@@ -1017,10 +1021,22 @@ def _run_two_stage_exhaustive_matching(
 
 def _locate_sparse_model(recon_dir: Path) -> Path:
     for tar_path in recon_dir.rglob("*.tar"):
-        extract_dir = recon_dir / "_extracted"
+        extract_dir = (recon_dir / "_extracted").resolve()
         extract_dir.mkdir(exist_ok=True)
         with tarfile.open(tar_path, "r:*") as tar:
-            tar.extractall(extract_dir)
+            members = tar.getmembers()
+            if len(members) > 50_000:
+                raise ValueError("Reconstruction archive exceeds maximum member count")
+            for member in members:
+                if not (member.isfile() or member.isdir()):
+                    raise ValueError(f"Unsupported tar entry type: {member.name!r}")
+                target = (extract_dir / member.name).resolve()
+                if target != extract_dir and extract_dir not in target.parents:
+                    raise ValueError(f"Unsafe tar path escapes destination: {member.name!r}")
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(extract_dir, filter="data")
+            else:
+                tar.extractall(extract_dir, members=members)
     for marker in ("cameras.bin", "cameras.txt"):
         found = next(recon_dir.rglob(marker), None)
         if found is not None:
@@ -1036,3 +1052,17 @@ def _camera_intrinsics(cam: Any, width: int, height: int) -> tuple[float, float,
     if len(p) >= 4:
         return float(p[0]), float(p[1]), float(p[2]), float(p[3])
     return float(max(width, height)), float(max(width, height)), width / 2.0, height / 2.0
+
+
+def extract_features_compat(pycolmap: Any, db_path: Any, image_path: Any, *, camera_mode: Any, camera_model: str) -> Any:
+    """Call pycolmap.extract_features across 4.x versions.
+
+    pycolmap 4.2.x removed the direct `camera_model` kwarg; the camera model must go
+    through `ImageReaderOptions`, which older 4.x releases also accept.
+    """
+    return pycolmap.extract_features(
+        str(db_path),
+        str(image_path),
+        camera_mode=camera_mode,
+        reader_options=pycolmap.ImageReaderOptions(camera_model=camera_model),
+    )

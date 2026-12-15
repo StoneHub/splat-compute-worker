@@ -95,13 +95,23 @@ def main_colab_bridge(argv: list[str] | None = None) -> int:
     parser.add_argument("--token", default=os.environ.get("SPLAT_COLAB_BRIDGE_TOKEN"))
     parser.add_argument("--no-auth", action="store_true")
     parser.add_argument("--poll-interval", type=float, default=4.0)
+    parser.add_argument(
+        "--colab-config",
+        metavar="PATH",
+        default=None,
+        help="Path passed to the Colab CLI as `--config <path>` before every subcommand",
+    )
     args = parser.parse_args(argv)
 
     token = "" if args.no_auth else (args.token or secrets.token_urlsafe(24))
     store = JobStore(args.data_dir)
     runner = ColabBridgeRunner(
         store,
-        config=ColabBridgeConfig(gpu=args.gpu, poll_interval_seconds=args.poll_interval),
+        config=ColabBridgeConfig(
+            gpu=args.gpu,
+            poll_interval_seconds=args.poll_interval,
+            colab_config=args.colab_config,
+        ),
     )
     return _serve(args.host, args.port, args.data_dir, token, runner, "splats-colab-bridge")
 
