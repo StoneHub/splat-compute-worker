@@ -180,6 +180,15 @@ def _import_difix_runtime_components() -> dict[str, Any]:
     if not hasattr(peft, "LoraConfig"):
         raise ImportError("peft.LoraConfig is required by nvidia/difix_ref custom VAE")
 
+    # Verify legacy diffusers UNet modules required by nvidia/difix_ref custom UNet (removed in diffusers >=0.35/0.43).
+    for legacy_mod in ("diffusers.models.unet_2d_condition", "diffusers.models.unet_2d_blocks"):
+        try:
+            importlib.import_module(legacy_mod)
+        except ImportError as exc:
+            raise ImportError(
+                f"{legacy_mod} is required by nvidia/difix_ref custom UNet (pin diffusers>=0.29.0,<0.33.0)"
+            ) from exc
+
     pipeline_output_cls: Any = None
     try:
         out_mod = importlib.import_module("diffusers.pipelines.stable_diffusion.pipeline_output")
@@ -451,14 +460,25 @@ def is_cuda_enhancer_installed(model_id: str) -> bool:
                 and callable(getattr(pipeline_cls, "__call__", None))
             ):
                 return False
-            # Verify the DifixPipeline class can actually be instantiated with component stubs.
-            dummy_vae = types.SimpleNamespace(config=types.SimpleNamespace(block_out_channels=(128, 256, 512, 512)))
-            dummy_sched = types.SimpleNamespace(config=types.SimpleNamespace(steps_offset=1, clip_sample=False))
-            dummy_unet = types.SimpleNamespace(config=types.SimpleNamespace(sample_size=64))
+            # Verify the DifixPipeline class can actually be instantiated with real __module__-bearing stubs
+            # (real diffusers register_modules inspects component.__module__ / type(component).__module__).
+            class _ProbeConfig:
+                def __init__(self, **kw: Any) -> None:
+                    self.__dict__.update(kw)
+
+            class _ProbeComponent:
+                __module__ = "splat_compute_worker.refine"
+
+                def __init__(self, **cfg: Any) -> None:
+                    self.config = _ProbeConfig(**cfg)
+
+            dummy_vae = _ProbeComponent(block_out_channels=(128, 256, 512, 512))
+            dummy_sched = _ProbeComponent(steps_offset=1, clip_sample=False)
+            dummy_unet = _ProbeComponent(sample_size=64)
             probe = pipeline_cls(
                 vae=dummy_vae,
-                text_encoder=object(),
-                tokenizer=object(),
+                text_encoder=_ProbeComponent(),
+                tokenizer=_ProbeComponent(),
                 unet=dummy_unet,
                 scheduler=dummy_sched,
                 safety_checker=None,
@@ -1629,12 +1649,24 @@ def reconcile_matched_holdout_eval(
     if refined_psnr is None or baseline_psnr is None:
         return baseline_psnr, refined_psnr, post_cfg
 
-    if post_cfg != baseline_config:
+    matched_base_cfg = baseline_config
+    for _ in range(3):
+        if post_cfg == matched_base_cfg:
+            return baseline_psnr, refined_psnr, post_cfg
         if on_reeval_baseline is not None:
-            on_reeval_baseline(baseline_config, post_cfg)
+            on_reeval_baseline(matched_base_cfg, post_cfg)
         baseline_psnr, matched_base_cfg = eval_baseline_at(post_cfg[0], post_cfg[1])
-        if matched_base_cfg != post_cfg:
-            refined_psnr, post_cfg = eval_post(matched_base_cfg[0], matched_base_cfg[1])
+        if baseline_psnr is None:
+            return None, refined_psnr, post_cfg
+        if matched_base_cfg == post_cfg:
+            return baseline_psnr, refined_psnr, post_cfg
+        refined_psnr, post_cfg = eval_post(matched_base_cfg[0], matched_base_cfg[1])
+        if refined_psnr is None:
+            return baseline_psnr, None, post_cfg
+
+    # Suppress mismatched delta rather than returning apples-to-oranges PSNR metrics.
+    if matched_base_cfg != post_cfg:
+        return None, None, post_cfg
     return baseline_psnr, refined_psnr, post_cfg
 
 

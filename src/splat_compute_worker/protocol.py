@@ -118,20 +118,24 @@ _SECRET_PATTERNS = (
     ),
     (
         re.compile(
-            r"(?<![A-Za-z0-9_-])((?:authorization|proxy-authorization|x-api-key|x-auth-token|"
-            r"x-colab-runtime-proxy-token)\s*:\s*)(?!Bearer\s+|Basic\s+|\[REDACTED\])[^\s,;\"'}\]\\]+",
+            r"(?<![A-Za-z0-9_-])((?:authorization|proxy[-_]authorization|x[-_]api[-_]key|"
+            r"x[-_]auth[-_]token|x[-_]proxy[-_]token|proxy[-_]token|"
+            r"x[-_]colab[-_]runtime[-_]proxy[-_]token|colab[-_]runtime[-_]proxy[-_]token)\s*:\s*[\"']?)"
+            r"(?!Bearer\s+|Basic\s+|\[REDACTED\])[^\s,;\"'}\]\\]+([\"']?)",
             re.IGNORECASE,
         ),
-        r"\1[REDACTED]",
+        r"\1[REDACTED]\2",
     ),
     (
         re.compile(
             r"(?<![A-Za-z0-9_-])((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
-            r"bearer[_-]?token|proxy[_-]?token|api[_-]?key|client[_-]?secret|"
-            r"private[_-]?key|secret|jwt|password|passwd|token)\s*=\s*)(?!\[REDACTED\])[^&\s\"'}\]\\,;]+",
+            r"bearer[_-]?token|proxy[_-]?token|colab[-_]runtime[-_]proxy[-_]token|"
+            r"api[_-]?key|x[-_]api[-_]key|client[_-]?secret|"
+            r"private[_-]?key|secret|jwt|password|passwd|token)\s*=\s*[\"']?)"
+            r"(?!\[REDACTED\])[^&\s\"'}\]\\,;]+([\"']?)",
             re.IGNORECASE,
         ),
-        r"\1[REDACTED]",
+        r"\1[REDACTED]\2",
     ),
     (_RAW_JWT_RE, "[REDACTED]"),
 )
@@ -185,10 +189,11 @@ def redact_secrets_in_obj(value: Any) -> Any:
     if isinstance(value, dict):
         redacted: dict[Any, Any] = {}
         for k, v in value.items():
+            safe_k = redact_secrets(k) if isinstance(k, str) else k
             if _is_sensitive_key(k):
-                redacted[k] = _redact_sensitive_value(v)
+                redacted[safe_k] = _redact_sensitive_value(v)
             else:
-                redacted[k] = redact_secrets_in_obj(v)
+                redacted[safe_k] = redact_secrets_in_obj(v)
         return redacted
     if isinstance(value, list):
         return [redact_secrets_in_obj(v) for v in value]
@@ -404,7 +409,11 @@ def _validate_target_camera(raw: Any, idx: int) -> dict[str, Any]:
     raw_id = raw.get("id")
     if not isinstance(raw_id, str):
         raise ValueError(f"targetCameras[{idx}].id must be a non-empty string")
-    cam_id = raw_id.strip()
+    if raw_id != raw_id.strip():
+        raise ValueError(
+            f"targetCameras[{idx}].id {raw_id!r} must not contain leading or trailing whitespace"
+        )
+    cam_id = raw_id
     if (
         not cam_id
         or len(cam_id) > 64

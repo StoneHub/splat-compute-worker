@@ -1907,6 +1907,9 @@ def test_difix_ref_revision_pin_and_runtime_revalidation(tmp_path: Path, monkeyp
     fake_peft = types.SimpleNamespace(LoraConfig=object)
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+    monkeypatch.setitem(sys.modules, "diffusers.models", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "diffusers.models.unet_2d_condition", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "diffusers.models.unet_2d_blocks", types.SimpleNamespace())
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
     monkeypatch.setitem(sys.modules, "peft", fake_peft)
 
@@ -2165,8 +2168,25 @@ def test_difix_pipeline_loader_invocation_and_capability_gate(monkeypatch):
     monkeypatch.setattr(fake_torch.cuda, "is_available", lambda: False)
     assert is_cuda_enhancer_installed("difix_ref") is False
 
-    # 5. All components + CUDA available -> True, and DifixRefEnhancer loads & invokes DifixPipeline!
+    # 4b. Incompatible diffusers 0.43+ lacking legacy UNet modules -> False!
     monkeypatch.setattr(fake_torch.cuda, "is_available", lambda: True)
+    monkeypatch.delitem(sys.modules, "diffusers.models.unet_2d_condition", raising=False)
+    monkeypatch.delitem(sys.modules, "diffusers.models.unet_2d_blocks", raising=False)
+    assert is_cuda_enhancer_installed("difix_ref") is False
+
+    # 5. All components + legacy diffusers UNet modules + CUDA available -> True, and register_modules checks __module__!
+    monkeypatch.setitem(sys.modules, "diffusers.models", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "diffusers.models.unet_2d_condition", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "diffusers.models.unet_2d_blocks", types.SimpleNamespace())
+
+    def _strict_register(self: Any, **kwargs: Any) -> None:
+        for name, mod in kwargs.items():
+            if mod is not None:
+                # Real diffusers inspects module.__module__ / type(module).__module__!
+                assert hasattr(mod, "__module__") and isinstance(mod.__module__, str), f"{name} missing __module__"
+            setattr(self, name, mod)
+
+    monkeypatch.setattr(FakeDiffusionPipeline, "register_modules", _strict_register, raising=False)
     assert is_cuda_enhancer_installed("difix_ref") is True
 
     # Confirm both refine.get_difix_pipeline_class and remote_payload._get_difix_pipeline_class return DifixPipeline.
@@ -2825,5 +2845,65 @@ def test_legacy_duplicate_manifest_idempotency_vs_strict_new_and_refine(tmp_path
             },
             allow_duplicate_manifests=True,
         )
+
+
+def test_round3_holdout_suppression_redaction_and_camera_id_whitespace():
+    # 1. Successive backoffs failing to converge suppress mismatched delta rather than returning mismatched PSNR.
+    post_calls = iter([(22.5, (512, True)), (22.1, (256, True)), (22.0, (256, True)), (21.9, (128, True))])
+    base_calls = iter([(23.0, (512, False)), (22.8, (256, False)), (22.7, (128, False))])
+    b, r, cfg = reconcile_matched_holdout_eval(
+        baseline_psnr=24.0,
+        baseline_config=(1024, False),
+        eval_post=lambda _res, _ch: next(post_calls),
+        eval_baseline_at=lambda _res, _ch: next(base_calls),
+    )
+    assert b is None and r is None and cfg == (128, True)
+
+    # 2. Quoted API-key assignments, proxy-token headers, and sensitive URL dict keys are redacted in both protocol and remote_payload.
+    sample_text = (
+        'api_key="SUPER_SECRET_KEY_1" token=\'SUPER_SECRET_KEY_2\' '
+        'Proxy-Token: MY_PROXY_SECRET x-colab-runtime-proxy-token: "MY_PROXY_2"'
+    )
+    for fn in (redact_secrets, remote_payload.redact_secrets):
+        scrubbed = fn(sample_text)
+        for leak in ("SUPER_SECRET_KEY_1", "SUPER_SECRET_KEY_2", "MY_PROXY_SECRET", "MY_PROXY_2"):
+            assert leak not in scrubbed
+
+    url_key_obj = {
+        "https://colab.example/upload?colab-runtime-proxy-token=LEAKED_URL_TOK": "ok",
+        "nested": {"https://x/?token=LEAKED_NESTED_KEY": "ok"},
+    }
+    for obj_fn in (redact_secrets_in_obj, remote_payload._redact_obj):
+        scrubbed_obj = obj_fn(url_key_obj)
+        serialized = json.dumps(scrubbed_obj)
+        assert "LEAKED_URL_TOK" not in serialized
+        assert "LEAKED_NESTED_KEY" not in serialized
+
+    # 3. Leading/trailing whitespace in targetCameras[*].id is rejected (exact parity with Swift).
+    from splat_compute_worker.protocol import validate_refine_config
+
+    with pytest.raises(ValueError, match="whitespace"):
+        validate_refine_config(
+            {
+                "mode": "fill_angles",
+                "model": "mock",
+                "targetCameras": [
+                    {
+                        "id": " pin-1 ",
+                        "worldToCamera": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+                        "width": 512,
+                        "height": 512,
+                        "fx": 400.0,
+                        "fy": 400.0,
+                        "cx": 256.0,
+                        "cy": 256.0,
+                    }
+                ]
+                * 3,
+            },
+            files=[],
+            allowed_refine_models=("mock",),
+        )
+
 
 

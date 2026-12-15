@@ -113,20 +113,24 @@ _SECRET_PATTERNS = (
     ),
     (
         re.compile(
-            r"(?<![A-Za-z0-9_-])((?:authorization|proxy-authorization|x-api-key|x-auth-token|"
-            r"x-colab-runtime-proxy-token)\s*:\s*)(?!Bearer\s+|Basic\s+|\[REDACTED\])[^\s,;\"'}\]\\]+",
+            r"(?<![A-Za-z0-9_-])((?:authorization|proxy[-_]authorization|x[-_]api[-_]key|"
+            r"x[-_]auth[-_]token|x[-_]proxy[-_]token|proxy[-_]token|"
+            r"x[-_]colab[-_]runtime[-_]proxy[-_]token|colab[-_]runtime[-_]proxy[-_]token)\s*:\s*[\"']?)"
+            r"(?!Bearer\s+|Basic\s+|\[REDACTED\])[^\s,;\"'}\]\\]+([\"']?)",
             re.IGNORECASE,
         ),
-        r"\1[REDACTED]",
+        r"\1[REDACTED]\2",
     ),
     (
         re.compile(
             r"(?<![A-Za-z0-9_-])((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
-            r"bearer[_-]?token|proxy[_-]?token|api[_-]?key|client[_-]?secret|"
-            r"private[_-]?key|secret|jwt|password|passwd|token)\s*=\s*)(?!\[REDACTED\])[^&\s\"'}\]\\,;]+",
+            r"bearer[_-]?token|proxy[_-]?token|colab[-_]runtime[-_]proxy[-_]token|"
+            r"api[_-]?key|x[-_]api[-_]key|client[_-]?secret|"
+            r"private[_-]?key|secret|jwt|password|passwd|token)\s*=\s*[\"']?)"
+            r"(?!\[REDACTED\])[^&\s\"'}\]\\,;]+([\"']?)",
             re.IGNORECASE,
         ),
-        r"\1[REDACTED]",
+        r"\1[REDACTED]\2",
     ),
     (_RAW_JWT_RE, "[REDACTED]"),
 )
@@ -177,10 +181,11 @@ def _redact_obj(value: Any) -> Any:
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
         for k, v in value.items():
+            safe_k = redact_secrets(k) if isinstance(k, str) else k
             if _is_sensitive_key(k):
-                out[k] = _redact_sensitive_value(v)
+                out[safe_k] = _redact_sensitive_value(v)
             else:
-                out[k] = _redact_obj(v)
+                out[safe_k] = _redact_obj(v)
         return out
     if isinstance(value, list):
         return [_redact_obj(v) for v in value]
@@ -229,8 +234,16 @@ def ensure_packages(pkgs: list[str]) -> None:
     import_names = {"pycolmap-cuda12": "pycolmap", "pillow": "PIL", "pytorch-msssim": "pytorch_msssim"}
     missing = []
     for pkg in pkgs:
-        base = pkg.split("==")[0]
+        base = re.split(r"[=<>!~]", pkg, maxsplit=1)[0].strip()
         mod = import_names.get(base.lower(), base.replace("-", "_"))
+        has_constraint = base != pkg.strip()
+        if has_constraint and base.lower() == "diffusers":
+            try:
+                importlib.import_module("diffusers.models.unet_2d_condition")
+                importlib.import_module("diffusers.models.unet_2d_blocks")
+            except ImportError:
+                missing.append(pkg)
+                continue
         try:
             __import__(mod)
         except ImportError:
@@ -1176,12 +1189,22 @@ def _reconcile_matched_holdout_eval(
     refined_psnr, post_cfg = eval_post(baseline_config[0], baseline_config[1])
     if refined_psnr is None or baseline_psnr is None:
         return baseline_psnr, refined_psnr, post_cfg
-    if post_cfg != baseline_config:
+    matched_base_cfg = baseline_config
+    for _ in range(3):
+        if post_cfg == matched_base_cfg:
+            return baseline_psnr, refined_psnr, post_cfg
         if on_reeval_baseline is not None:
-            on_reeval_baseline(baseline_config, post_cfg)
+            on_reeval_baseline(matched_base_cfg, post_cfg)
         baseline_psnr, matched_base_cfg = eval_baseline_at(post_cfg[0], post_cfg[1])
-        if matched_base_cfg != post_cfg:
-            refined_psnr, post_cfg = eval_post(matched_base_cfg[0], matched_base_cfg[1])
+        if baseline_psnr is None:
+            return None, refined_psnr, post_cfg
+        if matched_base_cfg == post_cfg:
+            return baseline_psnr, refined_psnr, post_cfg
+        refined_psnr, post_cfg = eval_post(matched_base_cfg[0], matched_base_cfg[1])
+        if refined_psnr is None:
+            return baseline_psnr, None, post_cfg
+    if matched_base_cfg != post_cfg:
+        return None, None, post_cfg
     return baseline_psnr, refined_psnr, post_cfg
 
 
@@ -1360,6 +1383,13 @@ def _get_difix_pipeline_class() -> type[Any]:
         raise ImportError("transformers.CLIPTextModel and CLIPTokenizer are required for DifixPipeline")
     if not hasattr(peft, "LoraConfig"):
         raise ImportError("peft.LoraConfig is required by nvidia/difix_ref custom VAE")
+    for legacy_mod in ("diffusers.models.unet_2d_condition", "diffusers.models.unet_2d_blocks"):
+        try:
+            importlib.import_module(legacy_mod)
+        except ImportError as exc:
+            raise ImportError(
+                f"{legacy_mod} is required by nvidia/difix_ref custom UNet (pin diffusers==0.31.0)"
+            ) from exc
 
     pipeline_output_cls: Any = None
     try:
@@ -2137,7 +2167,16 @@ def run_refine(submission: dict[str, Any]) -> None:
             f"(supported: {sorted(COLAB_SUPPORTED_REFINE_MODELS)})"
         )
 
-    pkgs = ["pycolmap", "gsplat", "pytorch-msssim", "pillow", "diffusers", "transformers", "accelerate", "peft"]
+    pkgs = [
+        "pycolmap",
+        "gsplat",
+        "pytorch-msssim",
+        "pillow",
+        "diffusers==0.31.0",
+        "transformers",
+        "accelerate",
+        "peft",
+    ]
     ensure_packages(pkgs)
 
     import pycolmap
