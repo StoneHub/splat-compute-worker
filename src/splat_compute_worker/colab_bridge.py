@@ -152,39 +152,30 @@ def _write_secret_file_atomic(token_path: Path, token: str, *, overwrite: bool) 
     _ensure_private_parent(token_path.parent)
     _check_no_symlink(token_path, "token file")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    payload = f"{token}\n".encode("utf-8")
-
-    if not overwrite:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
-        try:
-            fd = os.open(str(token_path), flags, 0o600)
-        except FileExistsError:
+    target = (
+        token_path.parent / f".{token_path.name}.{secrets.token_hex(6)}.tmp"
+        if overwrite
+        else token_path
+    )
+    try:
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+    except FileExistsError:
+        if not overwrite:
             return False
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, payload)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        return True
-
-    tmp_path = token_path.parent / f".{token_path.name}.{secrets.token_hex(6)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
-    fd = os.open(str(tmp_path), flags, 0o600)
+        raise
     try:
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, payload)
+            os.write(fd, f"{token}\n".encode("utf-8"))
             os.fsync(fd)
         finally:
             os.close(fd)
-        _check_no_symlink(token_path, "token file")
-        os.replace(tmp_path, token_path)
+        if overwrite:
+            _check_no_symlink(token_path, "token file")
+            os.replace(target, token_path)
     except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if overwrite:
+            target.unlink(missing_ok=True)
         raise
     return True
 
@@ -195,19 +186,13 @@ def load_or_create_token(token_path: Path = DEFAULT_TOKEN_PATH, *, rotate: bool 
     _check_no_symlink(path.parent, "token directory")
     _check_no_symlink(path, "token file")
 
-    if rotate:
+    if rotate or not path.exists():
         token = secrets.token_urlsafe(32)
-        _write_secret_file_atomic(path, token, overwrite=True)
-        return token
-
-    if not path.exists():
-        token = secrets.token_urlsafe(32)
-        if _write_secret_file_atomic(path, token, overwrite=False):
+        if _write_secret_file_atomic(path, token, overwrite=rotate):
             return token
 
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(path), os.O_RDONLY | nofollow)
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
         raise ValueError(f"Refusing to open token file {path}: {exc}") from exc
     try:
@@ -219,7 +204,6 @@ def load_or_create_token(token_path: Path = DEFAULT_TOKEN_PATH, *, rotate: bool 
         raw = os.read(fd, 4096).decode("utf-8").strip()
     finally:
         os.close(fd)
-
     if not raw:
         raise ValueError(f"Token file is empty: {path}")
     return raw
@@ -228,90 +212,44 @@ def load_or_create_token(token_path: Path = DEFAULT_TOKEN_PATH, *, rotate: bool 
 def inspect_token_file(token_path: Path = DEFAULT_TOKEN_PATH) -> dict[str, Any]:
     """Read-only permission & safety audit of the persisted token file (for `doctor`)."""
     path = token_path.expanduser()
-    info: dict[str, Any] = {
-        "path": str(path),
-        "exists": False,
-        "ok": True,
-        "status": "ok",
-        "mode": None,
-        "detail": "",
-    }
+    base: dict[str, Any] = {"path": str(path), "exists": False, "ok": True, "status": "ok", "mode": None, "detail": ""}
     if path.parent.is_symlink():
-        info.update(
-            ok=False,
-            status="fail",
-            detail=f"Token directory is a symlink ({path.parent}); remove symlink before starting.",
-        )
-        return info
+        return {**base, "ok": False, "status": "fail", "detail": f"Token directory is a symlink ({path.parent}); remove symlink before starting."}
     if path.is_symlink():
-        info.update(
-            exists=True,
-            ok=False,
-            status="fail",
-            detail=f"Token file is a symlink ({path}); remove it and let the bridge generate a regular 0600 file.",
-        )
-        return info
+        return {**base, "exists": True, "ok": False, "status": "fail", "detail": f"Token file is a symlink ({path}); remove it and let the bridge generate a regular 0600 file."}
     if not path.exists():
-        info.update(
-            exists=False,
-            ok=True,
-            status="missing",
-            detail="Not created yet (will be created with mode 0600 on first run).",
-        )
-        return info
-
+        return {**base, "status": "missing", "detail": "Not created yet (will be created with mode 0600 on first run)."}
     try:
         st = os.lstat(path)
     except OSError as exc:
-        info.update(exists=True, ok=False, status="fail", detail=f"Cannot stat token file: {exc}")
-        return info
+        return {**base, "exists": True, "ok": False, "status": "fail", "detail": f"Cannot stat token file: {exc}"}
 
     mode_bits = stat.S_IMODE(st.st_mode)
-    info["exists"] = True
-    info["mode"] = f"{mode_bits:04o}"
+    base.update(exists=True, mode=f"{mode_bits:04o}")
     if not stat.S_ISREG(st.st_mode):
-        info.update(ok=False, status="fail", detail="Token path is not a regular file.")
-        return info
+        return {**base, "ok": False, "status": "fail", "detail": "Token path is not a regular file."}
     if (mode_bits & 0o077) != 0:
-        info.update(
-            ok=False,
-            status="fail",
-            detail=f"Insecure token file permissions ({mode_bits:04o}); run: chmod 600 {path}",
-        )
-        return info
+        return {**base, "ok": False, "status": "fail", "detail": f"Insecure token file permissions ({mode_bits:04o}); run: chmod 600 {path}"}
     if st.st_size == 0:
-        info.update(
-            ok=False,
-            status="fail",
-            detail=f"Token file is empty; run: splats-colab-bridge token --rotate --token-file {path}",
-        )
-        return info
+        return {**base, "ok": False, "status": "fail", "detail": f"Token file is empty; run: splats-colab-bridge token --rotate --token-file {path}"}
+    return {**base, "detail": f"Present with mode {mode_bits:04o}."}
 
-    info["detail"] = f"Present with mode {mode_bits:04o}."
-    return info
+
+def _colab_cmd(colab_binary: str, colab_config: str | None, *args: str) -> list[str]:
+    cmd = [colab_binary]
+    if colab_config:
+        cmd += ["--config", colab_config]
+    return [*cmd, *args]
 
 
 def parse_colab_usage(stdout: str, stderr: str = "") -> dict[str, Any]:
     """Parse `colab usage` output without fabricating numeric defaults."""
     combined = f"{stdout}\n{stderr}"
-    units: float | None = None
-    burn_rate: float | None = None
-    active: int | None = None
-
-    m = _BALANCE_RE.search(combined)
-    if m:
-        units = float(m.group(1))
-    m = _RATE_RE.search(combined)
-    if m:
-        burn_rate = float(m.group(1))
-    m = _ACTIVE_RE.search(combined)
-    if m:
-        active = int(m.group(1))
-
+    bal, rate, active = _BALANCE_RE.search(combined), _RATE_RE.search(combined), _ACTIVE_RE.search(combined)
     return {
-        "unitsRemaining": units,
-        "burnRatePerHour": burn_rate,
-        "activeSessions": active,
+        "unitsRemaining": float(bal.group(1)) if bal else None,
+        "burnRatePerHour": float(rate.group(1)) if rate else None,
+        "activeSessions": int(active.group(1)) if active else None,
     }
 
 
@@ -323,44 +261,16 @@ def probe_colab_status(
     timeout: int = 10,
 ) -> dict[str, Any]:
     """Run a single non-interactive `colab usage` probe and return structured status."""
-    binary_path = resolve_colab_binary(colab_binary)
-    if binary_path is None:
-        return {
-            "binaryAvailable": False,
-            "signedIn": False,
-            "unitsRemaining": None,
-            "burnRatePerHour": None,
-            "activeSessions": None,
-        }
-
-    cmd = [colab_binary]
-    if colab_config:
-        cmd += ["--config", colab_config]
-    cmd.append("usage")
-
+    empty = {"unitsRemaining": None, "burnRatePerHour": None, "activeSessions": None}
+    if resolve_colab_binary(colab_binary) is None:
+        return {"binaryAvailable": False, "signedIn": False, **empty}
     try:
-        proc = command_runner(cmd, timeout)
+        proc = command_runner(_colab_cmd(colab_binary, colab_config, "usage"), timeout)
     except (subprocess.TimeoutExpired, OSError):
-        return {
-            "binaryAvailable": True,
-            "signedIn": False,
-            "unitsRemaining": None,
-            "burnRatePerHour": None,
-            "activeSessions": None,
-        }
-
+        return {"binaryAvailable": True, "signedIn": False, **empty}
     parsed = parse_colab_usage(proc.stdout or "", proc.stderr or "")
-    has_usage_data = any(
-        parsed[k] is not None for k in ("unitsRemaining", "burnRatePerHour", "activeSessions")
-    )
-    signed_in = proc.returncode == 0 and has_usage_data
-    return {
-        "binaryAvailable": True,
-        "signedIn": signed_in,
-        "unitsRemaining": parsed["unitsRemaining"] if signed_in else None,
-        "burnRatePerHour": parsed["burnRatePerHour"] if signed_in else None,
-        "activeSessions": parsed["activeSessions"] if signed_in else None,
-    }
+    signed_in = proc.returncode == 0 and any(v is not None for v in parsed.values())
+    return {"binaryAvailable": True, "signedIn": signed_in, **(parsed if signed_in else empty)}
 
 
 def probe_colab_version(
@@ -373,12 +283,8 @@ def probe_colab_version(
     """Query `colab version` non-interactively."""
     if resolve_colab_binary(colab_binary) is None:
         return None
-    cmd = [colab_binary]
-    if colab_config:
-        cmd += ["--config", colab_config]
-    cmd.append("version")
     try:
-        proc = command_runner(cmd, timeout)
+        proc = command_runner(_colab_cmd(colab_binary, colab_config, "version"), timeout)
     except (subprocess.TimeoutExpired, OSError):
         return None
     if proc.returncode != 0:
@@ -513,6 +419,10 @@ class ColabBridgeRunner(JobRunner):
     def _session_name(self, _job_id: str) -> str:
         return f"splat-{secrets.token_hex(6)}"
 
+    def _clear_active_session_locked(self, session: str) -> None:
+        for jid in [k for k, v in self._active_sessions.items() if v == session]:
+            self._active_sessions.pop(jid, None)
+
     def _record_owned_session(self, session: str, job_id: str) -> None:
         with self._session_lock:
             sessions = load_owned_sessions(self.store.data_dir)
@@ -530,35 +440,21 @@ class ColabBridgeRunner(JobRunner):
     def _remove_owned_session(self, session: str) -> None:
         with self._session_lock:
             sessions = load_owned_sessions(self.store.data_dir)
-            if session in sessions:
-                sessions.pop(session, None)
+            if sessions.pop(session, None) is not None:
                 _save_owned_sessions(self.store.data_dir, sessions)
-            for jid, sess in list(self._active_sessions.items()):
-                if sess == session:
-                    self._active_sessions.pop(jid, None)
+            self._clear_active_session_locked(session)
 
     def _mark_session_unresolved(self, session: str, error: str) -> None:
         with self._session_lock:
             sessions = load_owned_sessions(self.store.data_dir)
-            entry = sessions.get(session) or {
-                "session": session,
-                "gpu": self.config.gpu,
-                "createdAt": utc_now_iso(),
-            }
-            entry["state"] = "unresolved"
-            entry["updatedAt"] = utc_now_iso()
-            entry["lastStopError"] = redact_secrets(error)[:400]
+            entry = sessions.get(session) or {"session": session, "gpu": self.config.gpu, "createdAt": utc_now_iso()}
+            entry.update(state="unresolved", updatedAt=utc_now_iso(), lastStopError=redact_secrets(error)[:400])
             sessions[session] = entry
             _save_owned_sessions(self.store.data_dir, sessions)
-            for jid, sess in list(self._active_sessions.items()):
-                if sess == session:
-                    self._active_sessions.pop(jid, None)
+            self._clear_active_session_locked(session)
 
     def _colab(self, *args: str, timeout: int = 300, check: bool = True) -> subprocess.CompletedProcess[str]:
-        cmd = [self.config.colab_binary]
-        if self.config.colab_config:
-            cmd += ["--config", self.config.colab_config]
-        cmd += list(args)
+        cmd = _colab_cmd(self.config.colab_binary, self.config.colab_config, *args)
         proc = self._run_cmd(cmd, timeout)
         if check and proc.returncode != 0:
             raise RuntimeError(
@@ -676,78 +572,51 @@ class ColabBridgeRunner(JobRunner):
             self._colab("exec", "-s", session, "--timeout", "120", "-f", str(self._write_start_trigger(job_id)), timeout=150)
 
             # Poll remote events.jsonl and pull preview artifacts incrementally.
-            consecutive_poll_timeouts = 0
-            consecutive_poll_failures = 0
+            poll_failures = 0
             seen_remote_lines = 0
             pulled_artifacts: set[str] = set()
             final_state: str | None = None
+
+            def _record_poll_failure(err_msg: str, warn_detail: str | None = None) -> None:
+                nonlocal poll_failures
+                poll_failures += 1
+                if poll_failures > self.config.max_poll_timeouts:
+                    raise RuntimeError(err_msg)
+                if warn_detail:
+                    self.store.append_event(job_id, {"kind": "warning", "phase": "running", "detail": warn_detail})
 
             while not cancel_ev.is_set():
                 time.sleep(self.config.poll_interval_seconds)
                 if cancel_ev.is_set():
                     break
 
-                elapsed_hours = (time.monotonic() - t0) / 3600.0
-                units_used = round(elapsed_hours * rate, 3)
-
+                units_used = round(((time.monotonic() - t0) / 3600.0) * rate, 3)
                 try:
                     poll_proc = self._colab(
-                        "exec",
-                        "-s",
-                        session,
-                        "--timeout",
-                        "60",
-                        "-f",
-                        str(self._write_poll_script(job_id, seen_remote_lines)),
-                        timeout=90,
-                        check=False,
+                        "exec", "-s", session, "--timeout", "60",
+                        "-f", str(self._write_poll_script(job_id, seen_remote_lines)),
+                        timeout=90, check=False,
                     )
                 except subprocess.TimeoutExpired:
                     # gsplat CUDA JIT compilation can starve the exec channel for minutes.
-                    consecutive_poll_timeouts += 1
-                    if consecutive_poll_timeouts > self.config.max_poll_timeouts:
-                        raise RuntimeError(
-                            f"Colab poll timed out {consecutive_poll_timeouts} consecutive times"
-                        )
-                    self.store.append_event(
-                        job_id,
-                        {
-                            "kind": "warning",
-                            "phase": "running",
-                            "detail": (
-                                f"Colab poll timed out "
-                                f"({consecutive_poll_timeouts}/{self.config.max_poll_timeouts + 1}); retrying"
-                            ),
-                        },
+                    _record_poll_failure(
+                        f"Colab poll timed out {poll_failures + 1} consecutive times",
+                        f"Colab poll timed out ({poll_failures + 1}/{self.config.max_poll_timeouts + 1}); retrying",
                     )
                     continue
-                consecutive_poll_timeouts = 0
                 if poll_proc.returncode != 0:
-                    consecutive_poll_failures += 1
-                    if consecutive_poll_failures > self.config.max_poll_timeouts:
-                        raise RuntimeError(
-                            f"Colab poll failed {consecutive_poll_failures} consecutive times: "
-                            f"{redact_secrets(poll_proc.stderr.strip())[:200]}"
-                        )
-                    self.store.append_event(
-                        job_id,
-                        {
-                            "kind": "warning",
-                            "phase": "running",
-                            "detail": f"Colab poll hiccup: {redact_secrets(poll_proc.stderr.strip())[:200]}",
-                        },
+                    err = redact_secrets(poll_proc.stderr.strip())[:200]
+                    _record_poll_failure(
+                        f"Colab poll failed {poll_failures + 1} consecutive times: {err}",
+                        f"Colab poll hiccup: {err}",
                     )
                     continue
 
                 payload = _extract_json_marker(poll_proc.stdout, "SPLAT_POLL_JSON:")
                 if not payload:
-                    consecutive_poll_failures += 1
-                    if consecutive_poll_failures > self.config.max_poll_timeouts:
-                        raise RuntimeError(
-                            f"Colab poll returned no status payload {consecutive_poll_failures} consecutive times"
-                        )
+                    _record_poll_failure(f"Colab poll returned no status payload {poll_failures + 1} consecutive times")
                     continue
-                consecutive_poll_failures = 0
+                poll_failures = 0
 
                 for ev in payload.get("events", []):
                     seen_remote_lines += 1

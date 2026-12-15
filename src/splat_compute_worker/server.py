@@ -41,45 +41,26 @@ class _HTTPRequestError(Exception):
 
 
 class RotatingJSONLLogger:
-    """Thread-safe rotating JSONL logger for structured request/job telemetry (never logs secrets)."""
+    """Thread-safe rotating JSONL logger (0600, O_NOFOLLOW; never logs secrets)."""
 
-    def __init__(
-        self,
-        log_path: Path,
-        *,
-        max_bytes: int = DEFAULT_LOG_MAX_BYTES,
-        backup_count: int = 3,
-    ) -> None:
+    def __init__(self, log_path: Path, *, max_bytes: int = DEFAULT_LOG_MAX_BYTES, backup_count: int = 3) -> None:
         self.log_path = log_path
         self.max_bytes = max(1024, int(max_bytes))
         self.backup_count = max(1, int(backup_count))
         self._lock = threading.Lock()
 
-    def _ensure_dir(self) -> None:
-        self.log_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(self.log_path.parent, 0o700)
-        except OSError:
-            pass
-
-    def _rotate_locked(self) -> None:
-        for idx in range(self.backup_count - 1, 0, -1):
-            src = self.log_path.with_name(f"{self.log_path.name}.{idx}")
-            dst = self.log_path.with_name(f"{self.log_path.name}.{idx + 1}")
-            if src.exists():
-                src.replace(dst)
-        if self.log_path.exists():
-            first_backup = self.log_path.with_name(f"{self.log_path.name}.1")
-            self.log_path.replace(first_backup)
-
     def write(self, record: dict[str, Any]) -> None:
-        entry = {"ts": utc_now_iso(), **record}
-        raw = (json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8")
+        raw = (json.dumps({"ts": utc_now_iso(), **record}, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
             try:
-                self._ensure_dir()
+                self.log_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                os.chmod(self.log_path.parent, 0o700)
                 if self.log_path.exists() and self.log_path.stat().st_size + len(raw) > self.max_bytes:
-                    self._rotate_locked()
+                    for idx in range(self.backup_count - 1, 0, -1):
+                        src = self.log_path.with_name(f"{self.log_path.name}.{idx}")
+                        if src.exists():
+                            src.replace(self.log_path.with_name(f"{self.log_path.name}.{idx + 1}"))
+                    self.log_path.replace(self.log_path.with_name(f"{self.log_path.name}.1"))
                 fd = os.open(
                     str(self.log_path),
                     os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
@@ -132,54 +113,41 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
-    def _begin_request(self) -> tuple[float, str]:
-        parsed_path = urlparse(self.path).path or "/"
+    def _begin_request(self) -> None:
         self._req_started_at = time.monotonic()
-        self._req_path = parsed_path
-        self._req_status: int | None = None
-        return self._req_started_at, parsed_path
+        self._req_path = urlparse(self.path).path or "/"
 
     def _finish_request_log(self, status: int) -> None:
         started = getattr(self, "_req_started_at", None)
-        path = getattr(self, "_req_path", "/")
-        duration_ms = round((time.monotonic() - started) * 1000.0, 2) if started is not None else 0.0
         self.server.structured_logger.write(
             {
                 "event": "http_request",
                 "method": self.command,
-                "path": path,
+                "path": getattr(self, "_req_path", "/"),
                 "status": int(status),
-                "durationMs": duration_ms,
+                "durationMs": round((time.monotonic() - started) * 1000.0, 2) if started else 0.0,
             }
         )
 
     def _has_unread_body(self) -> bool:
-        if self.headers.get("Transfer-Encoding"):
-            return True
         cl = self.headers.get("Content-Length")
-        return bool(cl and cl.strip() != "0")
+        return bool(self.headers.get("Transfer-Encoding") or (cl and cl.strip() != "0"))
 
     def _check_auth(self) -> bool:
         token = self.server.bearer_token
         if not token:
             return True
         auth = self.headers.get("Authorization", "")
-        if not auth.startswith("Bearer "):
+        ok = auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), token)
+        if not ok:
             if self._has_unread_body():
                 self.close_connection = True
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized", "message": "Missing bearer token"})
-            return False
-        provided = auth[len("Bearer ") :].strip()
-        if not hmac.compare_digest(provided, token):
-            if self._has_unread_body():
-                self.close_connection = True
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized", "message": "Invalid bearer token"})
-            return False
-        return True
+            msg = "Invalid bearer token" if auth.startswith("Bearer ") else "Missing bearer token"
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized", "message": msg})
+        return ok
 
     def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self._req_status = int(status)
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -189,6 +157,11 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
         self._finish_request_log(int(status))
+
+    def _send_http_error(self, exc: _HTTPRequestError) -> None:
+        if exc.close:
+            self.close_connection = True
+        self._send_json(exc.status, {"error": exc.error, "message": exc.message})
 
     def _send_internal_error(self, exc: Exception) -> None:
         self.server.structured_logger.write(
@@ -206,35 +179,22 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _parse_content_length(self, max_bytes: int) -> int:
-        te_headers = self.headers.get_all("Transfer-Encoding") or []
-        if te_headers:
+        if self.headers.get_all("Transfer-Encoding"):
             raise _HTTPRequestError(
                 HTTPStatus.BAD_REQUEST,
                 "unsupportedTransferEncoding",
                 "Transfer-Encoding is not supported; send a single Content-Length header",
                 close=True,
             )
-
         cl_headers = self.headers.get_all("Content-Length") or []
-        if len(cl_headers) > 1:
+        if len(cl_headers) > 1 or (cl_headers and not _DECIMAL_RE.match(cl_headers[0].strip())):
             raise _HTTPRequestError(
                 HTTPStatus.BAD_REQUEST,
                 "invalidContentLength",
-                "Multiple Content-Length headers are not allowed",
+                "Content-Length must be a single non-negative decimal integer",
                 close=True,
             )
-        if not cl_headers:
-            return 0
-
-        raw_len = cl_headers[0].strip()
-        if not _DECIMAL_RE.match(raw_len):
-            raise _HTTPRequestError(
-                HTTPStatus.BAD_REQUEST,
-                "invalidContentLength",
-                "Content-Length must be a non-negative decimal integer",
-                close=True,
-            )
-        length = int(raw_len)
+        length = int(cl_headers[0].strip()) if cl_headers else 0
         if length > max_bytes:
             raise _HTTPRequestError(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -245,18 +205,13 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
         return length
 
     def _read_exact(self, length: int) -> bytes:
-        if length <= 0:
-            return b""
         chunks: list[bytes] = []
         remaining = length
         while remaining > 0:
             part = self.rfile.read(remaining)
             if not part:
                 raise _HTTPRequestError(
-                    HTTPStatus.BAD_REQUEST,
-                    "incompleteBody",
-                    "Incomplete request body",
-                    close=True,
+                    HTTPStatus.BAD_REQUEST, "incompleteBody", "Incomplete request body", close=True
                 )
             chunks.append(part)
             remaining -= len(part)
@@ -264,11 +219,10 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
 
     def _read_json_body(self) -> dict[str, Any]:
         length = self._parse_content_length(MAX_JSON_BODY_BYTES)
-        if length == 0:
+        if not length:
             return {}
-        raw = self._read_exact(length)
         try:
-            data = json.loads(raw.decode("utf-8"))
+            data = json.loads(self._read_exact(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("Invalid JSON request body") from exc
         if not isinstance(data, dict):
@@ -276,8 +230,7 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
         return data
 
     def _drain_small_body(self) -> None:
-        length = self._parse_content_length(MAX_JSON_BODY_BYTES)
-        if length > 0:
+        if length := self._parse_content_length(MAX_JSON_BODY_BYTES):
             self._read_exact(length)
 
     def do_GET(self) -> None:
@@ -286,16 +239,12 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
         parts = [p for p in parsed.path.split("/") if p]
 
         try:
+            self._parse_content_length(0)
             if parts == ["v1", "health"]:
                 meta = self.server.runner.health_metadata()
                 self._send_json(
                     HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "protocolVersion": PROTOCOL_VERSION,
-                        "workerId": self.server.worker_id,
-                        **meta,
-                    },
+                    {"ok": True, "protocolVersion": PROTOCOL_VERSION, "workerId": self.server.worker_id, **meta},
                 )
                 return
 
@@ -304,13 +253,13 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
 
             if parts == ["v1", "status"]:
                 self._send_json(HTTPStatus.OK, self.server.runner.status_metadata())
-                return
-
-            if parts == ["v1", "jobs"]:
+            elif parts == ["v1", "jobs"]:
                 qs = parse_qs(parsed.query)
-                runs_loop: bool | None = None
-                if "runsProductLoop" in qs:
-                    runs_loop = qs["runsProductLoop"][0].lower() in ("1", "true", "yes")
+                runs_loop = (
+                    qs["runsProductLoop"][0].lower() in ("1", "true", "yes")
+                    if "runsProductLoop" in qs
+                    else None
+                )
                 jobs = self.server.store.query_jobs(
                     attempt_id=qs.get("attemptId", [None])[0],
                     source_capture_id=qs.get("sourceCaptureId", [None])[0],
@@ -318,25 +267,20 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
                     runs_product_loop=runs_loop,
                 )
                 self._send_json(HTTPStatus.OK, {"jobs": jobs})
-                return
-
-            if len(parts) == 3 and parts[:2] == ["v1", "jobs"]:
+            elif len(parts) == 3 and parts[:2] == ["v1", "jobs"]:
                 rec = self.server.store.get_job(parts[2])
                 if rec is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknownJob"})
-                    return
-                self._send_json(HTTPStatus.OK, self.server.store.status_dict(rec))
-                return
-
-            if len(parts) == 4 and parts[:2] == ["v1", "jobs"] and parts[3] == "events":
+                else:
+                    self._send_json(HTTPStatus.OK, self.server.store.status_dict(rec))
+            elif len(parts) == 4 and parts[:2] == ["v1", "jobs"] and parts[3] == "events":
                 self._handle_sse(parts[2], parse_qs(parsed.query))
-                return
-
-            if len(parts) == 5 and parts[:2] == ["v1", "jobs"] and parts[3] == "artifacts":
+            elif len(parts) == 5 and parts[:2] == ["v1", "jobs"] and parts[3] == "artifacts":
                 self._handle_artifact_download(parts[2], parts[4])
-                return
-
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "notFound"})
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "notFound"})
+        except _HTTPRequestError as exc:
+            self._send_http_error(exc)
         except Exception as exc:
             self._send_internal_error(exc)
 
@@ -409,9 +353,7 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
             self._drain_small_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "notFound"})
         except _HTTPRequestError as exc:
-            if exc.close:
-                self.close_connection = True
-            self._send_json(exc.status, {"error": exc.error, "message": exc.message})
+            self._send_http_error(exc)
         except JobConflictError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": "jobConflict", "message": str(exc)})
         except ValueError as exc:
@@ -423,15 +365,14 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
         self._begin_request()
         if not self._check_auth():
             return
-        parsed = urlparse(self.path)
-        parts = [p for p in parsed.path.split("/") if p]
+        parts = [p for p in urlparse(self.path).path.split("/") if p]
         if not (len(parts) == 4 and parts[:2] == ["v1", "jobs"] and parts[3] == "files"):
             if self._has_unread_body():
                 self.close_connection = True
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "notFound"})
             return
 
-        job_id = parts[2]
+        body_consumed = False
         try:
             length = self._parse_content_length(MAX_PUT_CHUNK_BYTES)
             role = self.headers.get("X-Splat-Role", "").strip()
@@ -441,8 +382,9 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
             expected_sha = self.headers.get("X-Splat-File-SHA256", "").strip()
             is_final = self.headers.get("X-Splat-Is-Final", "false").strip().lower() in ("1", "true", "yes")
             data = self._read_exact(length)
+            body_consumed = True
             result = self.server.store.receive_file_chunk(
-                job_id=job_id,
+                job_id=parts[2],
                 role=role,
                 relative_path=rel_path,
                 offset=offset,
@@ -453,26 +395,37 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_json(HTTPStatus.OK, result)
         except _HTTPRequestError as exc:
-            if exc.close:
-                self.close_connection = True
-            self._send_json(exc.status, {"error": exc.error, "message": exc.message})
+            self._send_http_error(exc)
         except KeyError:
+            if not body_consumed:
+                self.close_connection = True
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknownJob"})
         except ValueError as exc:
+            if not body_consumed:
+                self.close_connection = True
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "transferFailed", "message": str(exc)})
         except RuntimeError as exc:
+            if not body_consumed:
+                self.close_connection = True
             self._send_json(HTTPStatus.CONFLICT, {"error": "invalidState", "message": str(exc)})
         except Exception as exc:
             self._send_internal_error(exc)
 
+    def _write_sse_events(self, events: list[dict[str, Any]], cursor: int) -> int:
+        for ev in events:
+            seq = int(ev["sequence"])
+            frame = f"id: {seq}\nevent: job_event\ndata: {json.dumps(ev, separators=(',', ':'))}\n\n"
+            self.wfile.write(frame.encode("utf-8"))
+            cursor = max(cursor, seq)
+        self.wfile.flush()
+        return cursor
+
     def _handle_sse(self, job_id: str, qs: dict[str, list[str]]) -> None:
-        rec = self.server.store.get_job(job_id)
-        if rec is None:
+        if self.server.store.get_job(job_id) is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknownJob"})
             return
 
-        last_id_header = self.headers.get("Last-Event-ID")
-        after_str = qs.get("after", [last_id_header or "0"])[0]
+        after_str = qs.get("after", [self.headers.get("Last-Event-ID") or "0"])[0]
         try:
             cursor = max(0, int(after_str))
         except ValueError:
@@ -491,44 +444,28 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
                     job_id, cursor, timeout=self.server.heartbeat_interval_seconds
                 )
                 if events:
-                    for ev in events:
-                        seq = int(ev["sequence"])
-                        frame = (
-                            f"id: {seq}\n"
-                            f"event: job_event\n"
-                            f"data: {json.dumps(ev, separators=(',', ':'))}\n\n"
-                        ).encode("utf-8")
-                        self.wfile.write(frame)
-                        cursor = max(cursor, seq)
-                    self.wfile.flush()
+                    cursor = self._write_sse_events(events, cursor)
                 else:
-                    hb = {
-                        "jobId": job_id,
-                        "state": state,
-                        "lastEventSequence": cursor,
-                        "timestamp": utc_now_iso(),
-                    }
-                    frame = f"event: heartbeat\ndata: {json.dumps(hb, separators=(',', ':'))}\n\n".encode("utf-8")
-                    self.wfile.write(frame)
+                    hb = {"jobId": job_id, "state": state, "lastEventSequence": cursor, "timestamp": utc_now_iso()}
+                    self.wfile.write(f"event: heartbeat\ndata: {json.dumps(hb, separators=(',', ':'))}\n\n".encode("utf-8"))
                     self.wfile.flush()
 
                 if state in TERMINAL_STATES:
                     tail = self.server.store.read_events_after(job_id, cursor)
-                    for ev in tail:
-                        seq = int(ev["sequence"])
-                        frame = (
-                            f"id: {seq}\n"
-                            f"event: job_event\n"
-                            f"data: {json.dumps(ev, separators=(',', ':'))}\n\n"
-                        ).encode("utf-8")
-                        self.wfile.write(frame)
-                        cursor = max(cursor, seq)
-                    self.wfile.flush()
+                    if tail:
+                        cursor = self._write_sse_events(tail, cursor)
                     break
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
             self._finish_request_log(int(HTTPStatus.OK))
+
+    def _send_range_error(self, size: int) -> None:
+        self.send_response(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
+        self.send_header("Content-Range", f"bytes */{size}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        self._finish_request_log(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
 
     def _handle_artifact_download(self, job_id: str, artifact_id: str) -> None:
         resolved = self.server.store.resolve_artifact_path(job_id, artifact_id)
@@ -539,37 +476,21 @@ class SplatComputeRequestHandler(BaseHTTPRequestHandler):
         size = path.stat().st_size
         range_header = self.headers.get("Range")
 
-        start = 0
-        end = size - 1 if size > 0 else 0
-        status = HTTPStatus.OK
-
+        start, end, status = 0, (size - 1 if size > 0 else 0), HTTPStatus.OK
         if range_header and range_header.startswith("bytes=") and size > 0:
-            spec = range_header[len("bytes=") :].split(",")[0].strip()
-            parts = spec.split("-", 1)
+            parts = range_header[6:].split(",")[0].strip().split("-", 1)
             try:
                 if parts[0]:
-                    start = int(parts[0])
-                    end = int(parts[1]) if parts[1] else size - 1
+                    start, end = int(parts[0]), (int(parts[1]) if parts[1] else size - 1)
                 else:
-                    suffix = int(parts[1])
-                    start = max(0, size - suffix)
-                    end = size - 1
+                    start, end = max(0, size - int(parts[1])), size - 1
             except ValueError:
-                self.send_response(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                self._finish_request_log(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
+                self._send_range_error(size)
                 return
             if start < 0 or start >= size or end < start:
-                self.send_response(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                self._finish_request_log(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
+                self._send_range_error(size)
                 return
-            end = min(end, size - 1)
-            status = HTTPStatus.PARTIAL_CONTENT
+            end, status = min(end, size - 1), HTTPStatus.PARTIAL_CONTENT
 
         length = (end - start + 1) if size > 0 else 0
         self.send_response(int(status))

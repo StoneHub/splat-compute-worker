@@ -48,6 +48,16 @@ def _parse_iso_timestamp(value: str | None) -> float | None:
         return None
 
 
+def disk_usage_at(data_dir: Path) -> dict[str, int]:
+    root = data_dir.expanduser().resolve()
+    jobs_b, cache_b, logs_b = (
+        _dir_size_bytes(root / "jobs"),
+        _dir_size_bytes(root / "capture-cache"),
+        _dir_size_bytes(root / "logs"),
+    )
+    return {"jobsBytes": jobs_b, "cacheBytes": cache_b, "logsBytes": logs_b, "totalBytes": jobs_b + cache_b + logs_b}
+
+
 def _dir_size_bytes(path: Path) -> int:
     if not path.exists():
         return 0
@@ -132,31 +142,21 @@ class JobStore:
     def _load_existing(self, *, recover_interrupted: bool = True) -> None:
         for meta_path in sorted(self.jobs_dir.glob("*/job.json")):
             try:
-                raw = json.loads(meta_path.read_text(encoding="utf-8"))
-                rec = JobRecord.from_metadata_dict(raw)
-                self._jobs[rec.job_id] = rec
-                self._conditions[rec.job_id] = threading.Condition(self._lock)
-                if recover_interrupted and rec.state in ("running", "queued"):
-                    msg = "Job interrupted by worker restart"
-                    res = {
-                        "status": "interrupted",
-                        "message": msg,
-                        "artifacts": list(rec.artifacts),
-                    }
-                    self.finish_job(
-                        rec.job_id,
-                        "interrupted",
-                        event_payload={
-                            "kind": "failed",
-                            "phase": "failed",
-                            "detail": msg,
-                            "result": res,
-                        },
-                        message=msg,
-                        result=res,
-                    )
+                rec = JobRecord.from_metadata_dict(json.loads(meta_path.read_text(encoding="utf-8")))
             except Exception:
                 continue
+            self._jobs[rec.job_id] = rec
+            self._conditions[rec.job_id] = threading.Condition(self._lock)
+            if recover_interrupted and rec.state in ("running", "queued"):
+                msg = "Job interrupted by worker restart"
+                res = {"status": "interrupted", "message": msg, "artifacts": list(rec.artifacts)}
+                self.finish_job(
+                    rec.job_id,
+                    "interrupted",
+                    event_payload={"kind": "failed", "phase": "failed", "detail": msg, "result": res},
+                    message=msg,
+                    result=res,
+                )
 
     def job_dir(self, job_id: str) -> Path:
         return safe_resolve_under(self.jobs_dir, job_id)
@@ -607,40 +607,37 @@ class JobStore:
             return data
 
     def disk_usage_bytes(self) -> dict[str, int]:
-        jobs_bytes = _dir_size_bytes(self.jobs_dir)
-        cache_bytes = _dir_size_bytes(self.cache_dir)
-        logs_bytes = _dir_size_bytes(self.data_dir / "logs")
-        return {
-            "jobsBytes": jobs_bytes,
-            "cacheBytes": cache_bytes,
-            "logsBytes": logs_bytes,
-            "totalBytes": jobs_bytes + cache_bytes + logs_bytes,
-        }
+        return disk_usage_at(self.data_dir)
 
     def _job_timestamp(self, rec: JobRecord) -> float:
-        candidates: list[float] = []
-        parsed = _parse_iso_timestamp(rec.updated_at)
-        if parsed is not None:
-            candidates.append(parsed)
-        meta_path = self.job_dir(rec.job_id) / "job.json"
+        ts_vals = [t for t in (_parse_iso_timestamp(rec.updated_at),) if t is not None]
         try:
-            candidates.append(meta_path.stat().st_mtime)
+            ts_vals.append((self.job_dir(rec.job_id) / "job.json").stat().st_mtime)
         except OSError:
             pass
-        return min(candidates) if candidates else time.time()
+        return min(ts_vals) if ts_vals else time.time()
 
     def _staging_paths_for_job(self, job_id: str) -> list[Path]:
         jdir = self.job_dir(job_id)
-        paths: list[Path] = []
-        for sub in ("inputs", "work"):
-            candidate = jdir / sub
-            if candidate.exists():
-                paths.append(candidate)
-        for name in _STAGING_FILENAMES:
-            candidate = jdir / name
-            if candidate.exists():
-                paths.append(candidate)
-        return paths
+        return [jdir / n for n in ("inputs", "work", *_STAGING_FILENAMES) if (jdir / n).exists()]
+
+    def _iter_unprotected_cache_files(self, protected_captures: set[str]) -> list[tuple[float, Path, int]]:
+        files: list[tuple[float, Path, int]] = []
+        if not self.cache_dir.exists():
+            return files
+        for entry in self.cache_dir.iterdir():
+            if entry.name in protected_captures:
+                continue
+            candidates = entry.rglob("*") if entry.is_dir() else (entry,)
+            for f in candidates:
+                try:
+                    if f.is_file() and not f.is_symlink():
+                        st = f.stat()
+                        files.append((st.st_mtime, f, st.st_size))
+                except OSError:
+                    continue
+        files.sort(key=lambda item: item[0])
+        return files
 
     def garbage_collect(
         self,
@@ -651,160 +648,122 @@ class JobStore:
         protected_job_ids: set[str] | None = None,
         min_artifact_retention_seconds: float = 3600.0,
     ) -> dict[str, Any]:
-        """Purge expired or over-budget terminal jobs and capture-cache LRU while protecting active work."""
+        """Plan and optionally apply age + size-budget eviction while protecting active work."""
         now = time.time()
         cutoff = now - max(0.0, float(max_age_days)) * 86400.0
+        recent_cutoff = now - max(0.0, float(min_artifact_retention_seconds))
         max_bytes = max(0, int(max_bytes))
 
         with self._lock:
-            protected: set[str] = set(protected_job_ids or ())
-            for jid, rec in self._jobs.items():
-                if rec.state not in TERMINAL_STATES:
-                    protected.add(jid)
+            protected = set(protected_job_ids or ()) | {
+                jid for jid, rec in self._jobs.items() if rec.state not in TERMINAL_STATES
+            }
+            protected_captures = {
+                str(rec.submission["sourceCaptureId"]).replace("/", "_")
+                for jid in protected
+                if (rec := self._jobs.get(jid)) is not None and rec.submission.get("sourceCaptureId")
+            }
 
-            protected_captures: set[str] = set()
-            for jid in protected:
-                rec = self._jobs.get(jid)
-                if rec is not None:
-                    src_id = rec.submission.get("sourceCaptureId")
-                    if src_id:
-                        protected_captures.add(src_id.replace("/", "_"))
+            before_bytes = _dir_size_bytes(self.jobs_dir) + _dir_size_bytes(self.cache_dir)
+            remaining = before_bytes
 
-            jobs_before = _dir_size_bytes(self.jobs_dir)
-            cache_before = _dir_size_bytes(self.cache_dir)
-            before_bytes = jobs_before + cache_before
-            remaining_bytes = before_bytes
+            terminal_jobs = sorted(
+                (
+                    (self._job_timestamp(rec), jid, jdir, _dir_size_bytes(jdir))
+                    for jid, rec in self._jobs.items()
+                    if jid not in protected and (jdir := self.job_dir(jid)).exists()
+                ),
+                key=lambda item: item[0],
+            )
+            cache_files = self._iter_unprotected_cache_files(protected_captures)
 
-            terminal_jobs: list[tuple[float, str, Path, int]] = []
-            for jid, rec in self._jobs.items():
-                if jid in protected:
-                    continue
-                jdir = self.job_dir(jid)
-                if not jdir.exists():
-                    continue
-                terminal_jobs.append((self._job_timestamp(rec), jid, jdir, _dir_size_bytes(jdir)))
-            terminal_jobs.sort(key=lambda item: item[0])
-
-            cache_files: list[tuple[float, Path, int]] = []
-            if self.cache_dir.exists():
-                for entry in self.cache_dir.iterdir():
-                    if entry.name in protected_captures:
-                        continue
-                    if entry.is_dir():
-                        for f in entry.rglob("*"):
-                            try:
-                                if f.is_file() and not f.is_symlink():
-                                    st = f.stat()
-                                    cache_files.append((st.st_mtime, f, st.st_size))
-                            except OSError:
-                                continue
-                    elif entry.is_file() and not entry.is_symlink():
-                        try:
-                            st = entry.stat()
-                            cache_files.append((st.st_mtime, entry, st.st_size))
-                        except OSError:
-                            continue
-            cache_files.sort(key=lambda item: item[0])
-
-            removed_jobs: list[str] = []
-            cleaned_staging_jobs: list[str] = []
-            removed_cache_files: list[str] = []
-            removed_job_set: set[str] = set()
+            # Plan phase (pure, no filesystem mutations so dry-run == real plan).
+            jobs_to_remove: list[tuple[str, Path]] = []
+            removed_job_ids: set[str] = set()
+            staging_to_strip: list[tuple[str, list[Path]]] = []
+            stripped_bytes: dict[str, int] = {}
+            cache_to_remove: list[Path] = []
             removed_cache_set: set[Path] = set()
 
-            def _remove_job(jid: str, jdir: Path, size: int) -> None:
-                nonlocal remaining_bytes
-                removed_job_set.add(jid)
-                removed_jobs.append(jid)
-                remaining_bytes = max(0, remaining_bytes - size)
-                if not dry_run:
+            def _plan_job(jid: str, jdir: Path, size: int) -> None:
+                nonlocal remaining
+                removed_job_ids.add(jid)
+                jobs_to_remove.append((jid, jdir))
+                remaining = max(0, remaining - size)
+
+            def _plan_cache(path: Path, size: int) -> None:
+                nonlocal remaining
+                removed_cache_set.add(path)
+                cache_to_remove.append(path)
+                remaining = max(0, remaining - size)
+
+            # 1. Expired terminal jobs and cache files.
+            for ts, jid, jdir, size in terminal_jobs:
+                if ts <= cutoff:
+                    _plan_job(jid, jdir, size)
+            for mtime, fpath, size in cache_files:
+                if mtime <= cutoff:
+                    _plan_cache(fpath, size)
+
+            # 2a. Over budget: strip staging/inputs from surviving terminal jobs first.
+            if remaining > max_bytes:
+                for _ts, jid, _jdir, _size in terminal_jobs:
+                    if remaining <= max_bytes:
+                        break
+                    if jid in removed_job_ids:
+                        continue
+                    paths = self._staging_paths_for_job(jid)
+                    freed = sum(
+                        _dir_size_bytes(p) if p.is_dir() else (p.stat().st_size if p.is_file() else 0)
+                        for p in paths
+                    )
+                    if freed > 0:
+                        staging_to_strip.append((jid, paths))
+                        stripped_bytes[jid] = freed
+                        remaining = max(0, remaining - freed)
+
+            # 2b. Over budget: evict oldest unprotected capture-cache files.
+            if remaining > max_bytes:
+                for _mtime, fpath, size in cache_files:
+                    if remaining <= max_bytes:
+                        break
+                    if fpath not in removed_cache_set:
+                        _plan_cache(fpath, size)
+
+            # 2c. Over budget: evict oldest remaining terminal jobs outside retention grace window.
+            if remaining > max_bytes:
+                for ts, jid, jdir, orig_size in terminal_jobs:
+                    if remaining <= max_bytes:
+                        break
+                    if jid not in removed_job_ids and ts <= recent_cutoff:
+                        _plan_job(jid, jdir, max(0, orig_size - stripped_bytes.get(jid, 0)))
+
+            # Execution phase.
+            if not dry_run:
+                for jid, jdir in jobs_to_remove:
                     shutil.rmtree(jdir, ignore_errors=True)
                     self._jobs.pop(jid, None)
                     self._conditions.pop(jid, None)
-
-            def _remove_cache_file(path: Path, size: int) -> None:
-                nonlocal remaining_bytes
-                removed_cache_set.add(path)
-                try:
-                    rel = path.relative_to(self.cache_dir).as_posix()
-                except ValueError:
-                    rel = path.name
-                removed_cache_files.append(rel)
-                remaining_bytes = max(0, remaining_bytes - size)
-                if not dry_run:
-                    path.unlink(missing_ok=True)
-
-            # 1. Age-based eviction of terminal jobs and non-protected capture-cache files.
-            for ts, jid, jdir, size in terminal_jobs:
-                if ts <= cutoff:
-                    _remove_job(jid, jdir, size)
-
-            for mtime, fpath, size in cache_files:
-                if mtime <= cutoff:
-                    _remove_cache_file(fpath, size)
-
-            # 2a. Size-budget eviction: first strip staging/inputs from surviving terminal jobs.
-            stripped_staging_bytes: dict[str, int] = {}
-            if remaining_bytes > max_bytes:
-                for _ts, jid, _jdir, _size in terminal_jobs:
-                    if remaining_bytes <= max_bytes:
-                        break
-                    if jid in removed_job_set:
+                for jid, paths in staging_to_strip:
+                    if jid in removed_job_ids:
                         continue
-                    staging_paths = self._staging_paths_for_job(jid)
-                    freed_staging = 0
-                    for sp in staging_paths:
-                        freed_staging += _dir_size_bytes(sp) if sp.is_dir() else (sp.stat().st_size if sp.is_file() else 0)
-                        if not dry_run:
-                            if sp.is_dir():
-                                shutil.rmtree(sp, ignore_errors=True)
-                            else:
-                                sp.unlink(missing_ok=True)
-                    if freed_staging > 0:
-                        stripped_staging_bytes[jid] = freed_staging
-                        cleaned_staging_jobs.append(jid)
-                        remaining_bytes = max(0, remaining_bytes - freed_staging)
-
-            # 2b. Size-budget eviction: capture-cache LRU (oldest first).
-            if remaining_bytes > max_bytes:
-                for _mtime, fpath, size in cache_files:
-                    if remaining_bytes <= max_bytes:
-                        break
-                    if fpath in removed_cache_set:
-                        continue
-                    _remove_cache_file(fpath, size)
-
-            # 2c. Size-budget eviction: oldest remaining terminal jobs (protecting freshly finished outputs).
-            if remaining_bytes > max_bytes:
-                recent_cutoff = now - max(0.0, min_artifact_retention_seconds)
-                for ts, jid, jdir, orig_size in terminal_jobs:
-                    if remaining_bytes <= max_bytes:
-                        break
-                    if jid in removed_job_set or ts > recent_cutoff:
-                        continue
-                    cur_size = (
-                        _dir_size_bytes(jdir)
-                        if not dry_run
-                        else max(0, orig_size - stripped_staging_bytes.get(jid, 0))
-                    )
-                    _remove_job(jid, jdir, cur_size)
-
-            # Clean up empty capture-cache subdirectories.
-            if not dry_run and self.cache_dir.exists():
-                for root, dirs, files in os.walk(self.cache_dir, topdown=False):
-                    root_path = Path(root)
-                    if root_path == self.cache_dir:
-                        continue
-                    if not dirs and not files:
-                        try:
-                            root_path.rmdir()
-                        except OSError:
-                            pass
+                    for sp in paths:
+                        shutil.rmtree(sp, ignore_errors=True) if sp.is_dir() else sp.unlink(missing_ok=True)
+                for fpath in cache_to_remove:
+                    fpath.unlink(missing_ok=True)
+                if self.cache_dir.exists():
+                    for root, dirs, files in os.walk(self.cache_dir, topdown=False):
+                        root_path = Path(root)
+                        if root_path != self.cache_dir and not dirs and not files:
+                            try:
+                                root_path.rmdir()
+                            except OSError:
+                                pass
 
             after_bytes = (
                 (_dir_size_bytes(self.jobs_dir) + _dir_size_bytes(self.cache_dir))
                 if not dry_run
-                else remaining_bytes
+                else remaining
             )
             return {
                 "dryRun": dry_run,
@@ -813,8 +772,11 @@ class JobStore:
                 "totalBytesBefore": before_bytes,
                 "totalBytesAfter": after_bytes,
                 "freedBytes": max(0, before_bytes - after_bytes),
-                "removedJobs": removed_jobs,
-                "cleanedStagingJobs": cleaned_staging_jobs,
-                "removedCacheFiles": removed_cache_files,
+                "removedJobs": [jid for jid, _ in jobs_to_remove],
+                "cleanedStagingJobs": [jid for jid, _ in staging_to_strip],
+                "removedCacheFiles": [
+                    p.relative_to(self.cache_dir).as_posix() if p.is_relative_to(self.cache_dir) else p.name
+                    for p in cache_to_remove
+                ],
                 "protectedJobs": sorted(protected),
             }
