@@ -1127,9 +1127,10 @@ def extract_features_compat(pycolmap: Any, db_path: Any, image_path: Any, *, cam
     pycolmap 4.2.x removed the direct `camera_model` kwarg; the camera model must go
     through `ImageReaderOptions`, which older 4.x releases also accept.
     """
+    normalized_model = str(camera_model or "OPENCV").strip().upper().replace("-", "_")
     return pycolmap.extract_features(
         str(db_path),
         str(image_path),
         camera_mode=camera_mode,
-        reader_options=pycolmap.ImageReaderOptions(camera_model=camera_model),
+        reader_options=pycolmap.ImageReaderOptions(camera_model=normalized_model),
     )
