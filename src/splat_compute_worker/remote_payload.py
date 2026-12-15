@@ -80,6 +80,7 @@ def ensure_packages(pkgs: list[str]) -> None:
 
 def extract_features_compat(pycolmap: Any, db_path: Any, image_path: Any, *, camera_mode: Any, camera_model: str, device: Any = None) -> Any:
     """pycolmap 4.2.x removed the direct camera_model kwarg; pass it via ImageReaderOptions."""
+    normalized_model = str(camera_model or "OPENCV").strip().upper().replace("-", "_")
     kwargs: dict[str, Any] = {}
     if device is not None:
         kwargs["device"] = device
@@ -87,7 +88,7 @@ def extract_features_compat(pycolmap: Any, db_path: Any, image_path: Any, *, cam
         str(db_path),
         str(image_path),
         camera_mode=camera_mode,
-        reader_options=pycolmap.ImageReaderOptions(camera_model=camera_model),
+        reader_options=pycolmap.ImageReaderOptions(camera_model=normalized_model),
         **kwargs,
     )
 

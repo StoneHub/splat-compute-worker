@@ -426,3 +426,150 @@ def test_remote_payload_ensure_packages_import_mapping(tmp_path: Path, monkeypat
     assert "pillow" not in flat
     events = remote_payload.EVENTS_PATH.read_text(encoding="utf-8").splitlines()
     assert any("gsplat CUDA kernels compile on first use" in line for line in events)
+
+
+def test_server_rejects_chunked_bad_cl_and_oversized_bodies(live_server):
+    import http.client
+    from urllib.parse import urlparse
+
+    base_url, token, _, _ = live_server
+    parsed = urlparse(base_url)
+
+    def _raw_http(method: str, path: str, headers: list[tuple[str, str]], body: bytes = b"") -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        try:
+            conn.putrequest(method, path, skip_host=False, skip_accept_encoding=True)
+            for k, v in headers:
+                conn.putheader(k, v)
+            conn.endheaders()
+            if body:
+                conn.send(body)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    auth = ("Authorization", f"Bearer {token}")
+    cases = [
+        ("POST", "/v1/jobs", [auth, ("Transfer-Encoding", "chunked")], b"0\r\n\r\n", 400, "unsupportedTransferEncoding"),
+        ("GET", "/v1/health", [("Transfer-Encoding", "chunked")], b"", 400, "unsupportedTransferEncoding"),
+        ("POST", "/v1/jobs", [auth, ("Content-Length", "2"), ("Content-Length", "2")], b"{}", 400, "invalidContentLength"),
+        ("POST", "/v1/jobs", [auth, ("Content-Length", "+10")], b"", 400, "invalidContentLength"),
+        ("POST", "/v1/jobs", [auth, ("Content-Length", str(1024 * 1024 + 1))], b"", 413, "payloadTooLarge"),
+        ("PUT", "/v1/jobs/any-job/files", [auth, ("Content-Length", str(8 * 1024 * 1024 + 1))], b"", 413, "payloadTooLarge"),
+    ]
+    for method, path, headers, body, expected_code, expected_err in cases:
+        code, resp_body = _raw_http(method, path, headers, body)
+        assert code == expected_code and json.loads(resp_body)["error"] == expected_err
+
+
+def test_keepalive_drains_body_on_start_and_cancel_and_sanitizes_500(live_server, monkeypatch):
+    import http.client
+    from urllib.parse import urlparse
+
+    base_url, token, store, _ = live_server
+    parsed = urlparse(base_url)
+
+    sub = {"jobId": "job-keepalive", "stage": "reconstruct", "attemptId": "ka-1", "sourceCaptureId": "ka-cap", "files": []}
+    assert _request(f"{base_url}/v1/jobs", method="POST", token=token, json_body=sub)[0] == 201
+
+    status_conflict, _, conflict_body = _request(f"{base_url}/v1/jobs", method="POST", token=token, json_body={**sub, "stage": "train"})
+    assert status_conflict == 409 and json.loads(conflict_body)["error"] == "jobConflict"
+
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        conn.request("POST", "/v1/jobs/job-keepalive/cancel", body=b"{}", headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        r1 = conn.getresponse()
+        assert r1.status == 200 and json.loads(r1.read().decode("utf-8"))["state"] == "cancelled"
+        conn.request("GET", "/v1/health")
+        r2 = conn.getresponse()
+        assert r2.status == 200 and json.loads(r2.read().decode("utf-8"))["ok"] is True
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(store, "query_jobs", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("SECRET_INTERNAL_TRACE_12345")))
+    code, _, err_body = _request(f"{base_url}/v1/jobs?secretQuery=shouldNotLog", token=token)
+    assert code == 500 and b"SECRET_INTERNAL_TRACE_12345" not in err_body
+    assert json.loads(err_body) == {"error": "internalError", "message": "Internal server error"}
+
+    log_path = store.data_dir / "logs" / "bridge.jsonl"
+    log_text = log_path.read_text(encoding="utf-8")
+    assert token not in log_text and "Authorization" not in log_text and "shouldNotLog" not in log_text
+    assert any(json.loads(line).get("event") == "http_request" and json.loads(line).get("path") == "/v1/jobs" for line in log_text.splitlines() if line.strip())
+
+
+def test_store_terminal_event_atomicity_and_restart_interruption_recovery(tmp_path: Path):
+    store = JobStore(tmp_path / "atom-data")
+    rec, _ = store.create_or_get_job({"jobId": "job-atomic", "stage": "reconstruct", "attemptId": "a1", "sourceCaptureId": "c1", "files": []})
+    store.mark_state(rec.job_id, "running")
+
+    observed: dict[str, Any] = {}
+    listener = threading.Thread(target=lambda: observed.update(zip(("events", "state"), store.wait_for_events(rec.job_id, 0, timeout=5.0))), daemon=True)
+    listener.start()
+    time.sleep(0.05)
+
+    res = {"status": "succeeded", "message": "all good", "artifacts": []}
+    store.finish_job(rec.job_id, "succeeded", message="all good", result=res, event_payload={"kind": "finished", "phase": "completed", "detail": "all good", "result": res})
+    listener.join(timeout=3.0)
+    assert observed["state"] == "succeeded" and len(observed["events"]) == 1 and observed["events"][0]["kind"] == "finished"
+
+    for jid, state in (("job-was-running", "running"), ("job-was-queued", "queued")):
+        store.create_or_get_job({"jobId": jid, "stage": "train", "attemptId": jid, "sourceCaptureId": jid, "files": []})
+        store.mark_state(jid, state)
+
+    restarted = JobStore(tmp_path / "atom-data")
+    assert restarted.get_job("job-was-running").state == "interrupted"
+    assert restarted.get_job("job-was-queued").state == "interrupted"
+    assert restarted.get_job("job-atomic").state == "succeeded"
+    assert any(ev["kind"] == "failed" for ev in restarted.read_events_after("job-was-running", 0))
+
+
+def test_runner_serializes_concurrent_jobs_and_releases_refs(tmp_path: Path):
+    from splat_compute_worker.runners import JobRunner
+
+    store = JobStore(tmp_path / "conc-data")
+    active, lock = {"now": 0, "max": 0}, threading.Lock()
+
+    class _CountingRunner(JobRunner):
+        provider_name = "counting"
+
+        def execute(self, rec, cancel_ev):
+            with lock:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            time.sleep(0.08)
+            with lock:
+                active["now"] -= 1
+            res = {"status": "succeeded", "message": "done", "artifacts": []}
+            self.store.finish_job(rec.job_id, "succeeded", message="done", result=res, event_payload={"kind": "finished", "phase": "completed", "detail": "done", "result": res})
+
+    runner = _CountingRunner(store)
+    for jid in ("j1", "j2", "j3"):
+        store.create_or_get_job({"jobId": jid, "stage": "train", "attemptId": jid, "sourceCaptureId": jid, "files": []})
+        runner.start(jid)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not all(store.get_job(j).state == "succeeded" for j in ("j1", "j2", "j3")):
+        time.sleep(0.02)
+    time.sleep(0.05)
+    assert active["max"] == 1 and runner._threads == {} and runner._cancel_events == {}
+
+
+def test_rotating_jsonl_logger_rotates_and_short_read_rejected(live_server, tmp_path: Path):
+    import socket
+    from urllib.parse import urlparse
+    from splat_compute_worker.server import RotatingJSONLLogger
+
+    log_file = tmp_path / "logs" / "bridge.jsonl"
+    logger = RotatingJSONLLogger(log_file, max_bytes=1024, backup_count=2)
+    for idx in range(40):
+        logger.write({"event": "http_request", "method": "GET", "path": f"/v1/item/{idx}", "status": 200})
+    assert log_file.is_file() and log_file.with_name("bridge.jsonl.1").is_file()
+
+    base_url, token, _, _ = live_server
+    parsed = urlparse(base_url)
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=5) as sock:
+        sock.sendall(f"POST /v1/jobs HTTP/1.1\r\nHost: {parsed.hostname}:{parsed.port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\n\r\nshort".encode("utf-8"))
+        sock.shutdown(socket.SHUT_WR)
+        resp = b"".join(iter(lambda: sock.recv(4096), b""))
+    assert b"400" in resp.splitlines()[0] and b"incompleteBody" in resp

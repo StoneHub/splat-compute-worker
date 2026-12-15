@@ -12,13 +12,20 @@ Every endpoint except `GET /v1/health` requires:
 Authorization: Bearer <token>
 ```
 
-The token is generated on startup if not explicitly supplied, or configured by the host/provider.
+The token is persisted at `0600` (`~/.config/splats-colab-bridge/token`) for `splats-colab-bridge`, or supplied via `--token` / environment variable on `splat-compute-worker`.
+
+## Request limits
+
+- Requests with `Transfer-Encoding` (including `chunked`) are rejected (`400 Bad Request`).
+- Requests must provide at most one decimal `Content-Length` header.
+- Maximum JSON body size: `1 MiB` (`1,048,576` bytes); larger payloads return `413 Payload Too Large`.
+- Maximum `PUT /v1/jobs/{jobId}/files` chunk size: `8 MiB` (`8,388,608` bytes); larger chunks return `413 Payload Too Large`.
 
 ## Endpoints
 
 ### `GET /v1/health`
 
-Returns worker capabilities and hardware identity (no secret values):
+Unauthenticated, cheap readiness and capability probe (returns zero account data):
 
 ```json
 {
@@ -44,9 +51,31 @@ Returns worker capabilities and hardware identity (no secret values):
 }
 ```
 
+When hardware details are not known ahead of provisioning (for example `colab-bridge`), `vramTotalBytes` and `driverVersion` are `null`. If the `colab` CLI binary is missing, `ok` is `false` with a `reason` string and compute capabilities set to `false`.
+
+### `GET /v1/status`
+
+Authenticated provider status probe (requires `Authorization: Bearer <token>`). For `colab-bridge`, runs a single non-interactive `colab usage` probe (`stdin=/dev/null`, cached for 30 seconds) and returns `null` for any unknown numeric fields:
+
+```json
+{
+  "ok": true,
+  "authValid": true,
+  "protocolVersion": 1,
+  "provider": "colab-bridge",
+  "colab": {
+    "binaryAvailable": true,
+    "signedIn": true,
+    "unitsRemaining": 990.89,
+    "burnRatePerHour": 0.0,
+    "activeSessions": 0
+  }
+}
+```
+
 ### `POST /v1/jobs`
 
-Creates a job or idempotently attaches to an existing job with the same `jobId`. Checks the worker's capture cache (`sourceCaptureId` + `relativePath` + `sha256`) and returns which files are already accepted vs. still missing.
+Creates a job or idempotently attaches to an existing job with the same `jobId` and identical submission payload (resubmitting an existing `jobId` with a different payload returns `409 Conflict`). Checks the worker's capture cache (`sourceCaptureId` + `relativePath` + `sha256`) and returns which files are already accepted vs. still missing.
 
 Request:
 ```json
@@ -134,7 +163,7 @@ Exact-match query for job rediscovery (`attemptId`, `sourceCaptureId`, `captureS
 
 ### `GET /v1/jobs/{jobId}`
 
-Returns current `state`, `lastEventSequence`, `heartbeatAt`, `telemetry`, `artifacts`, and terminal `result` (if finished).
+Returns current `state` (`uploading` | `queued` | `running` | `succeeded` | `failed` | `cancelled` | `interrupted`), `lastEventSequence`, `heartbeatAt`, `telemetry`, `artifacts`, and terminal `result` (if finished). Jobs left `queued` or `running` across a worker restart are marked `interrupted` on startup.
 
 ### `GET /v1/jobs/{jobId}/events?after={seq}`
 
