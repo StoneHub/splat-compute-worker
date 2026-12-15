@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import array
 import gc
+import importlib
 import math
 import os
 import re
 import struct
 import sys
+import types
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,26 +135,351 @@ def resolve_difix_ref_revision(explicit: str | None = None) -> str:
     return cleaned or DIFIX_REF_HF_REVISION
 
 
+_DIFIX_PIPELINE_CLASS_CACHE: dict[tuple[Any, Any], type[Any]] = {}
+
+
+def _import_difix_runtime_components() -> dict[str, Any]:
+    """Import and verify every runtime component required by `nvidia/difix_ref` (`DifixPipeline`)."""
+    import diffusers
+    import peft
+    import torch
+    import transformers
+
+    diffusion_pipeline_cls = getattr(diffusers, "DiffusionPipeline", None)
+    if not (
+        isinstance(diffusion_pipeline_cls, type)
+        and callable(getattr(diffusion_pipeline_cls, "from_pretrained", None))
+    ):
+        raise ImportError("diffusers.DiffusionPipeline with from_pretrained is required for DifixPipeline")
+
+    ddpm_scheduler_cls = getattr(diffusers, "DDPMScheduler", None)
+    if ddpm_scheduler_cls is None:
+        try:
+            sched_mod = importlib.import_module("diffusers.schedulers")
+            ddpm_scheduler_cls = getattr(sched_mod, "DDPMScheduler", None)
+        except ImportError:
+            ddpm_scheduler_cls = None
+    if not isinstance(ddpm_scheduler_cls, type):
+        raise ImportError("diffusers.DDPMScheduler is required for nvidia/difix_ref")
+
+    vae_image_processor_cls = getattr(diffusers, "VaeImageProcessor", None)
+    if vae_image_processor_cls is None:
+        try:
+            ip_mod = importlib.import_module("diffusers.image_processor")
+            vae_image_processor_cls = getattr(ip_mod, "VaeImageProcessor", None)
+        except ImportError:
+            vae_image_processor_cls = None
+    if not isinstance(vae_image_processor_cls, type):
+        raise ImportError("diffusers.image_processor.VaeImageProcessor is required for DifixPipeline")
+
+    clip_text_model = getattr(transformers, "CLIPTextModel", None)
+    clip_tokenizer = getattr(transformers, "CLIPTokenizer", None)
+    if not (isinstance(clip_text_model, type) and isinstance(clip_tokenizer, type)):
+        raise ImportError("transformers.CLIPTextModel and CLIPTokenizer are required for DifixPipeline")
+
+    if not hasattr(peft, "LoraConfig"):
+        raise ImportError("peft.LoraConfig is required by nvidia/difix_ref custom VAE")
+
+    pipeline_output_cls: Any = None
+    try:
+        out_mod = importlib.import_module("diffusers.pipelines.stable_diffusion.pipeline_output")
+        pipeline_output_cls = getattr(out_mod, "StableDiffusionPipelineOutput", None)
+    except ImportError:
+        pipeline_output_cls = None
+
+    return {
+        "torch": torch,
+        "DiffusionPipeline": diffusion_pipeline_cls,
+        "DDPMScheduler": ddpm_scheduler_cls,
+        "VaeImageProcessor": vae_image_processor_cls,
+        "CLIPTextModel": clip_text_model,
+        "CLIPTokenizer": clip_tokenizer,
+        "StableDiffusionPipelineOutput": pipeline_output_cls,
+    }
+
+
+def _build_builtin_difix_pipeline_class() -> type[Any]:
+    """Construct a real, self-contained `DifixPipeline` subclass of `diffusers.DiffusionPipeline`.
+
+    Matches `nvidia/difix_ref` (`model_index.json` `_class_name: "DifixPipeline"`) and
+    `nv-tlabs/Difix3D` (`src/pipeline_difix.py`): single-step SD-Turbo denoising with
+    reference-image batch concatenation and custom VAE encoder->decoder skip activations.
+    """
+    comps = _import_difix_runtime_components()
+    base_cls = comps["DiffusionPipeline"]
+    vae_img_proc_cls = comps["VaeImageProcessor"]
+    pipeline_output_cls = comps["StableDiffusionPipelineOutput"]
+
+    cache_key = (base_cls, vae_img_proc_cls)
+    cached = _DIFIX_PIPELINE_CLASS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    class DifixPipeline(base_cls):  # type: ignore[misc,valid-type]
+        """Self-contained NVIDIA Difix3D+ (`nvidia/difix_ref`) single-step reference-conditioned pipeline."""
+
+        model_cpu_offload_seq = "text_encoder->unet->vae"
+        _optional_components = ["safety_checker", "feature_extractor", "image_encoder"]
+        _exclude_from_cpu_offload = ["safety_checker"]
+
+        def __init__(
+            self,
+            vae: Any,
+            text_encoder: Any,
+            tokenizer: Any,
+            unet: Any,
+            scheduler: Any,
+            safety_checker: Any = None,
+            feature_extractor: Any = None,
+            image_encoder: Any = None,
+            requires_safety_checker: bool = False,
+        ) -> None:
+            super().__init__()
+            if hasattr(self, "register_modules"):
+                self.register_modules(
+                    vae=vae,
+                    text_encoder=text_encoder,
+                    tokenizer=tokenizer,
+                    unet=unet,
+                    scheduler=scheduler,
+                    safety_checker=safety_checker,
+                    feature_extractor=feature_extractor,
+                    image_encoder=image_encoder,
+                )
+            else:
+                self.vae = vae
+                self.text_encoder = text_encoder
+                self.tokenizer = tokenizer
+                self.unet = unet
+                self.scheduler = scheduler
+                self.safety_checker = safety_checker
+                self.feature_extractor = feature_extractor
+                self.image_encoder = image_encoder
+
+            block_out = getattr(getattr(self.vae, "config", None), "block_out_channels", (128, 256, 512, 512))
+            self.vae_scale_factor = 2 ** (len(block_out) - 1)
+            self.image_processor = vae_img_proc_cls(vae_scale_factor=self.vae_scale_factor)
+            if hasattr(self, "register_to_config"):
+                self.register_to_config(requires_safety_checker=requires_safety_checker)
+
+        def enable_vae_slicing(self) -> None:
+            if hasattr(self.vae, "enable_slicing"):
+                self.vae.enable_slicing()
+
+        def enable_vae_tiling(self) -> None:
+            if hasattr(self.vae, "enable_tiling"):
+                self.vae.enable_tiling()
+
+        def __call__(
+            self,
+            prompt: str | Sequence[str] = "remove degradation",
+            image: Any = None,
+            ref_image: Any = None,
+            num_inference_steps: int = 1,
+            timesteps: Sequence[int] | None = None,
+            guidance_scale: float = 0.0,
+            generator: Any = None,
+            output_type: str = "pil",
+            return_dict: bool = True,
+            **kwargs: Any,
+        ) -> Any:
+            import torch
+
+            if image is None:
+                raise ValueError("DifixPipeline requires `image` input")
+            prompts = [prompt] if isinstance(prompt, str) else list(prompt)
+
+            device = getattr(self, "_execution_device", None)
+            if device is None:
+                device = getattr(self.unet, "device", None)
+            if device is None and hasattr(self.unet, "parameters"):
+                try:
+                    device = next(self.unet.parameters()).device
+                except StopIteration:
+                    device = "cpu"
+            if device is None:
+                device = "cpu"
+
+            unet_dtype = getattr(self.unet, "dtype", None)
+            if unet_dtype is None:
+                unet_dtype = getattr(torch, "float32", None)
+            vae_dtype = getattr(self.vae, "dtype", unet_dtype)
+
+            with torch.inference_mode():
+                max_len = int(getattr(self.tokenizer, "model_max_length", 77))
+                text_inputs = self.tokenizer(
+                    prompts,
+                    padding="max_length",
+                    max_length=max_len,
+                    truncation=True,
+                    return_tensors="pt",
+                )
+                input_ids = text_inputs.input_ids
+                if hasattr(input_ids, "to"):
+                    input_ids = input_ids.to(device)
+                prompt_embeds = self.text_encoder(input_ids)[0]
+                if hasattr(prompt_embeds, "to"):
+                    prompt_embeds = prompt_embeds.to(device=device, dtype=unet_dtype)
+
+                img_t = self.image_processor.preprocess(image)
+                if hasattr(img_t, "to"):
+                    img_t = img_t.to(device=device, dtype=vae_dtype)
+                target_batch = int(img_t.shape[0])
+
+                if ref_image is not None:
+                    ref_t = self.image_processor.preprocess(ref_image)
+                    if hasattr(ref_t, "to"):
+                        ref_t = ref_t.to(device=device, dtype=vae_dtype)
+                    enc_in = torch.cat([img_t, ref_t], dim=0)
+                else:
+                    enc_in = img_t
+
+                enc_out = self.vae.encode(enc_in)
+                if hasattr(enc_out, "latent_dist"):
+                    latents = enc_out.latent_dist.sample(generator)
+                elif hasattr(enc_out, "latents"):
+                    latents = enc_out.latents
+                else:
+                    latents = enc_out
+
+                scaling_factor = float(getattr(getattr(self.vae, "config", None), "scaling_factor", 0.18215))
+                latents = latents * scaling_factor
+                if hasattr(latents, "to"):
+                    latents = latents.to(device=device, dtype=unet_dtype)
+
+                if ref_image is not None:
+                    prompt_embeds = torch.cat([prompt_embeds, prompt_embeds], dim=0)
+
+                if timesteps is not None:
+                    ts_list = [int(t) for t in timesteps]
+                    try:
+                        self.scheduler.set_timesteps(timesteps=ts_list, device=device)
+                    except TypeError:
+                        self.scheduler.set_timesteps(len(ts_list), device=device)
+                        self.scheduler.timesteps = torch.tensor(ts_list, device=device)
+                else:
+                    self.scheduler.set_timesteps(int(num_inference_steps), device=device)
+
+                for t in self.scheduler.timesteps:
+                    latent_model_input = self.scheduler.scale_model_input(latents, t)
+                    noise_pred = self.unet(
+                        latent_model_input,
+                        t,
+                        encoder_hidden_states=prompt_embeds,
+                        return_dict=False,
+                    )[0]
+                    latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+
+                if ref_image is not None:
+                    latents = latents[:target_batch]
+
+                vae_enc = getattr(self.vae, "encoder", None)
+                vae_dec = getattr(self.vae, "decoder", None)
+                if vae_enc is not None and vae_dec is not None and hasattr(vae_enc, "current_down_blocks"):
+                    down_blocks = vae_enc.current_down_blocks
+                    if ref_image is not None and isinstance(down_blocks, (list, tuple)):
+                        vae_dec.incoming_skip_acts = [b[:target_batch] for b in down_blocks]
+                    else:
+                        vae_dec.incoming_skip_acts = down_blocks
+
+                if output_type == "latent":
+                    decoded = latents
+                else:
+                    decode_in = latents / scaling_factor
+                    if hasattr(decode_in, "to"):
+                        decode_in = decode_in.to(dtype=vae_dtype)
+                    decoded = self.vae.decode(decode_in, return_dict=False)[0]
+                    if ref_image is not None and getattr(decoded, "shape", [target_batch])[0] > target_batch:
+                        decoded = decoded[:target_batch]
+                    if hasattr(decoded, "to") and hasattr(torch, "float32"):
+                        decoded = decoded.to(dtype=torch.float32)
+                    do_denorm = [True] * int(getattr(decoded, "shape", [target_batch])[0])
+                    decoded = self.image_processor.postprocess(
+                        decoded, output_type=output_type, do_denormalize=do_denorm
+                    )
+
+            if hasattr(self, "maybe_free_model_hooks"):
+                self.maybe_free_model_hooks()
+            if not return_dict:
+                return (decoded, None)
+            if pipeline_output_cls is not None:
+                return pipeline_output_cls(images=decoded, nsfw_content_detected=None)
+            return types.SimpleNamespace(images=decoded, nsfw_content_detected=None)
+
+    DifixPipeline.__name__ = "DifixPipeline"
+    DifixPipeline.__qualname__ = "DifixPipeline"
+    _DIFIX_PIPELINE_CLASS_CACHE[cache_key] = DifixPipeline
+    return DifixPipeline
+
+
+def get_difix_pipeline_class() -> type[Any]:
+    """Return the concrete `DifixPipeline` class for `nvidia/difix_ref`.
+
+    Uses NVIDIA's installed `pipeline_difix.DifixPipeline` if present; otherwise constructs
+    the built-in self-contained `DifixPipeline(DiffusionPipeline)` adapter after verifying
+    all required `torch`/`diffusers`/`transformers`/`peft` components.
+    """
+    for mod_name in ("pipeline_difix", "difix.pipeline_difix"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        cls = getattr(mod, "DifixPipeline", None)
+        if isinstance(cls, type) and callable(getattr(cls, "from_pretrained", None)):
+            return cls
+    return _build_builtin_difix_pipeline_class()
+
+
 def is_cuda_enhancer_installed(model_id: str) -> bool:
-    """Return True if an implemented adapter and its runtime CUDA dependencies are available."""
+    """Return True if an implemented adapter and its full runtime CUDA dependencies are available."""
     if model_id not in ENHANCER_REGISTRY:
         return False
     if model_id == "difix_ref":
         try:
-            import diffusers  # noqa: F401
-            import gsplat  # noqa: F401
-            import torch  # noqa: F401
+            import gsplat
+            import torch
 
-            return bool(hasattr(diffusers, "DiffusionPipeline") and torch.cuda.is_available())
+            if not (hasattr(gsplat, "rasterization") and torch.cuda.is_available()):
+                return False
+            # Verify all required diffusers/transformers/peft components AND real DifixPipeline class.
+            _import_difix_runtime_components()
+            pipeline_cls = get_difix_pipeline_class()
+            if not (
+                isinstance(pipeline_cls, type)
+                and pipeline_cls.__name__ == "DifixPipeline"
+                and callable(getattr(pipeline_cls, "from_pretrained", None))
+                and callable(getattr(pipeline_cls, "__call__", None))
+            ):
+                return False
+            # Verify the DifixPipeline class can actually be instantiated with component stubs.
+            dummy_vae = types.SimpleNamespace(config=types.SimpleNamespace(block_out_channels=(128, 256, 512, 512)))
+            dummy_sched = types.SimpleNamespace(config=types.SimpleNamespace(steps_offset=1, clip_sample=False))
+            dummy_unet = types.SimpleNamespace(config=types.SimpleNamespace(sample_size=64))
+            probe = pipeline_cls(
+                vae=dummy_vae,
+                text_encoder=object(),
+                tokenizer=object(),
+                unet=dummy_unet,
+                scheduler=dummy_sched,
+                safety_checker=None,
+                feature_extractor=None,
+                image_encoder=None,
+                requires_safety_checker=False,
+            )
+            return callable(probe)
         except Exception:
             return False
     if model_id == "genfusion":
         try:
             import genfusion  # noqa: F401
-            import gsplat  # noqa: F401
-            import torch  # noqa: F401
+            import gsplat
+            import torch
 
-            return bool(hasattr(genfusion, "load_enhancer") and torch.cuda.is_available())
+            return bool(
+                hasattr(genfusion, "load_enhancer")
+                and hasattr(gsplat, "rasterization")
+                and torch.cuda.is_available()
+            )
         except Exception:
             return False
     return False
@@ -932,6 +1259,34 @@ def should_use_real_view(
     return math.floor((k + 1) * w + 1e-12) > math.floor(k * w + 1e-12)
 
 
+def select_distill_view_step(
+    global_step_index: int,
+    real_step_idx: int,
+    enhanced_step_idx: int,
+    *,
+    num_real_views: int,
+    num_enhanced_views: int,
+    anchor_real_view_weight: float,
+) -> tuple[bool, int, int, int]:
+    """Select (use_real, view_index, next_real_step_idx, next_enhanced_step_idx) with independent counters.
+
+    Using independent `real_step_idx` and `enhanced_step_idx` counters guarantees uniform coverage
+    across all enhanced target views regardless of GCD between the Bresenham schedule period and
+    the number of target pins (e.g. 5 target pins at anchorRealViewWeight=0.7 over 500 steps hit
+    every pin exactly 30 times).
+    """
+    use_real = should_use_real_view(
+        global_step_index,
+        anchor_real_view_weight,
+        has_enhanced_views=(num_enhanced_views > 0),
+    )
+    if use_real:
+        view_idx = real_step_idx % max(1, int(num_real_views))
+        return True, view_idx, real_step_idx + 1, enhanced_step_idx
+    view_idx = enhanced_step_idx % max(1, int(num_enhanced_views))
+    return False, view_idx, real_step_idx, enhanced_step_idx + 1
+
+
 # ---------------------------------------------------------------------------
 # Pluggable Refine Enhancer Interface & Registry
 # ---------------------------------------------------------------------------
@@ -987,11 +1342,11 @@ class DifixRefEnhancer(RefineEnhancer):
         low_vram: bool = False,
     ) -> None:
         import torch
-        from diffusers import DiffusionPipeline
 
+        pipeline_cls = get_difix_pipeline_class()
         torch_dtype = torch.bfloat16 if dtype == "bfloat16" else torch.float16
         self._device = device
-        self._pipe = DiffusionPipeline.from_pretrained(
+        self._pipe = pipeline_cls.from_pretrained(
             self.repo_id,
             revision=self.hf_revision,
             trust_remote_code=True,
@@ -1196,38 +1551,91 @@ def run_with_oom_resolution_backoff(
 ) -> tuple[Any, int]:
     """Run a GPU step, halving working resolution down to `min_resolution` on OOM,
     then optionally attempting a smaller-active-region / chunked-camera fallback before failing cleanly.
+
+    CRITICAL: Exits the `try/except` block completely (clearing the exception & traceback) BEFORE
+    calling `clear_cache()` and BEFORE retrying or calling `fallback_fn`, so Python exception frames
+    never keep local GPU tensors from the failed attempt alive across retries.
     """
     res = max(min_resolution, int(initial_resolution))
     while True:
+        oom_hit = False
+        oom_msg = ""
         try:
             return fn(res), res
         except Exception as exc:
             if not is_oom_error(exc):
                 raise
+            oom_hit = True
+            oom_msg = str(exc)
+            exc.__traceback__ = None
+            del exc
+
+        # Exception block has exited: active frame references are gone; now reclaim VRAM/objects.
+        if oom_hit:
             clear_cache()
             next_res = max(min_resolution, res // 2)
-            if next_res >= res:
-                if fallback_fn is not None:
-                    if on_fallback is not None:
-                        on_fallback(res)
-                    try:
-                        return fallback_fn(res), res
-                    except Exception as fb_exc:
-                        clear_cache()
-                        if not is_oom_error(fb_exc):
-                            raise
-                        raise RuntimeError(
-                            f"CUDA out of memory even at minimum resolution {res}px and "
-                            "smaller-active-region/chunked-camera fallback; "
-                            "aborting cleanly without truncating parent splats"
-                        ) from fb_exc
+            if next_res < res:
+                if on_backoff is not None:
+                    on_backoff(res, next_res)
+                res = next_res
+                continue
+
+            if fallback_fn is None:
                 raise RuntimeError(
                     f"CUDA out of memory even at minimum resolution {res}px; "
-                    "aborting cleanly without truncating parent splats"
-                ) from exc
-            if on_backoff is not None:
-                on_backoff(res, next_res)
-            res = next_res
+                    f"aborting cleanly without truncating parent splats ({oom_msg})"
+                )
+
+            if on_fallback is not None:
+                on_fallback(res)
+
+            fb_oom_hit = False
+            fb_oom_msg = ""
+            try:
+                return fallback_fn(res), res
+            except Exception as fb_exc:
+                if not is_oom_error(fb_exc):
+                    raise
+                fb_oom_hit = True
+                fb_oom_msg = str(fb_exc)
+                fb_exc.__traceback__ = None
+                del fb_exc
+
+            if fb_oom_hit:
+                clear_cache()
+                raise RuntimeError(
+                    f"CUDA out of memory even at minimum resolution {res}px and "
+                    "smaller-active-region/chunked-camera fallback; "
+                    f"aborting cleanly without truncating parent splats ({fb_oom_msg})"
+                )
+
+
+def reconcile_matched_holdout_eval(
+    *,
+    baseline_psnr: float | None,
+    baseline_config: tuple[int, bool],
+    eval_post: Callable[[int, bool], tuple[float | None, tuple[int, bool]]],
+    eval_baseline_at: Callable[[int, bool], tuple[float | None, tuple[int, bool]]],
+    on_reeval_baseline: Callable[[tuple[int, bool], tuple[int, bool]], None] | None = None,
+) -> tuple[float | None, float | None, tuple[int, bool]]:
+    """Run post-refine holdout evaluation and guarantee apples-to-apples baseline comparison.
+
+    If OOM backoff changed evaluation resolution or chunked-camera subset during training or
+    post-refine evaluation, re-evaluates baseline at the exact post-refine `(resolution, chunked)`
+    config (and if baseline itself backs off further, re-evaluates post-refine at that final config)
+    so `refined_psnr - baseline_psnr` always compares identical resolution and camera subset.
+    """
+    refined_psnr, post_cfg = eval_post(baseline_config[0], baseline_config[1])
+    if refined_psnr is None or baseline_psnr is None:
+        return baseline_psnr, refined_psnr, post_cfg
+
+    if post_cfg != baseline_config:
+        if on_reeval_baseline is not None:
+            on_reeval_baseline(baseline_config, post_cfg)
+        baseline_psnr, matched_base_cfg = eval_baseline_at(post_cfg[0], post_cfg[1])
+        if matched_base_cfg != post_cfg:
+            refined_psnr, post_cfg = eval_post(matched_base_cfg[0], matched_base_cfg[1])
+    return baseline_psnr, refined_psnr, post_cfg
 
 
 def execute_sequential_refine_rounds(

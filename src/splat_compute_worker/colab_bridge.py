@@ -914,10 +914,12 @@ print("UNPACK_OK")
         p = self.store.job_dir(job_id) / "_colab_start_trigger.py"
         p.write_text(
             """import os, subprocess
-os.makedirs("/content/job_out", exist_ok=True)
+os.makedirs("/content/job_out", mode=0o700, exist_ok=True)
+fd = os.open("/content/job_out/stdout.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+log_fh = os.fdopen(fd, "w", encoding="utf-8")
 proc = subprocess.Popen(
     ["python3", "-u", "/content/run_splat_job.py"],
-    stdout=open("/content/job_out/stdout.log", "w"),
+    stdout=log_fh,
     stderr=subprocess.STDOUT,
     start_new_session=True,
 )

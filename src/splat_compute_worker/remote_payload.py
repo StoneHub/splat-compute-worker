@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import array
 import gc
+import importlib
 import json
 import math
 import os
@@ -19,6 +20,8 @@ import subprocess
 import sys
 import tarfile
 import time
+import traceback
+import types
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -46,24 +49,119 @@ _REQUIRED_3DGS_PROPS = frozenset(
 _SH_REST_COUNT_TO_DEGREE = {0: 0, 9: 1, 24: 2, 45: 3}
 _F_REST_NAME_RE = re.compile(r"^f_rest_(0|[1-9][0-9]*)$")
 
+_RAW_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"
+)
+
+_SENSITIVE_KEY_EXACT = frozenset(
+    {
+        "token",
+        "authorization",
+        "proxy_authorization",
+        "api_key",
+        "apikey",
+        "proxy_token",
+        "proxytoken",
+        "secret",
+        "jwt",
+        "password",
+        "passwd",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "bearer_token",
+        "client_secret",
+        "private_key",
+        "colab_runtime_proxy_token",
+        "x_api_key",
+        "x_auth_token",
+        "x_colab_runtime_proxy_token",
+    }
+)
+_SENSITIVE_KEY_SUFFIXES = (
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_api_key",
+    "_apikey",
+    "_jwt",
+    "_authorization",
+    "_private_key",
+)
+_SENSITIVE_KEY_PREFIXES = (
+    "secret_",
+    "api_key_",
+    "proxy_token_",
+    "auth_token_",
+)
+
 _SECRET_PATTERNS = (
-    (re.compile(r"(colab-runtime-proxy-token=)[^\s&\"']+", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"(Bearer\s+)\S+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(colab-runtime-proxy-token=)(?!\[REDACTED\])[^\s&\"'}\]\\]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"((?:Bearer|Basic)\s+)(?!\[REDACTED\])[^\s\"'}\]\\,;]+", re.IGNORECASE), r"\1[REDACTED]"),
     (
         re.compile(
-            r"\b((?:access_token|refresh_token|id_token|auth_token|token)\s*=\s*)[^&\s\"']+",
+            r'(["\'](?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|'
+            r'bearer[_-]?token|proxy[_-]?token|colab[-_]runtime[-_]proxy[-_]token|'
+            r'api[_-]?key|x[-_]api[-_]key|x[-_]auth[-_]token|authorization|'
+            r'proxy[-_]authorization|client[_-]?secret|private[_-]?key|'
+            r'secret|jwt|password|passwd|token)["\']\s*:\s*["\'])(?!\[REDACTED\])[^"\']+(["\'])',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]\2",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_-])((?:authorization|proxy-authorization|x-api-key|x-auth-token|"
+            r"x-colab-runtime-proxy-token)\s*:\s*)(?!Bearer\s+|Basic\s+|\[REDACTED\])[^\s,;\"'}\]\\]+",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
     ),
     (
         re.compile(
-            r'("(?:access_token|refresh_token|id_token|auth_token|token)"\s*:\s*")[^"]+"',
+            r"(?<![A-Za-z0-9_-])((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
+            r"bearer[_-]?token|proxy[_-]?token|api[_-]?key|client[_-]?secret|"
+            r"private[_-]?key|secret|jwt|password|passwd|token)\s*=\s*)(?!\[REDACTED\])[^&\s\"'}\]\\,;]+",
             re.IGNORECASE,
         ),
-        r'\1[REDACTED]"',
+        r"\1[REDACTED]",
     ),
+    (_RAW_JWT_RE, "[REDACTED]"),
 )
+
+
+def _is_sensitive_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip())
+    norm = re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
+    if not norm:
+        return False
+    if norm in _SENSITIVE_KEY_EXACT:
+        return True
+    if norm.endswith(_SENSITIVE_KEY_SUFFIXES):
+        return True
+    if norm.startswith(_SENSITIVE_KEY_PREFIXES):
+        return True
+    return False
+
+
+def _redact_sensitive_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return "[REDACTED]" if value else ""
+    if isinstance(value, (bytes, bytearray, int, float)):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {k: _redact_sensitive_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_sensitive_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_sensitive_value(v) for v in value)
+    return "[REDACTED]"
 
 
 def redact_secrets(text: str) -> str:
@@ -77,7 +175,13 @@ def _redact_obj(value: Any) -> Any:
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, dict):
-        return {k: _redact_obj(v) for k, v in value.items()}
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            if _is_sensitive_key(k):
+                out[k] = _redact_sensitive_value(v)
+            else:
+                out[k] = _redact_obj(v)
+        return out
     if isinstance(value, list):
         return [_redact_obj(v) for v in value]
     if isinstance(value, tuple):
@@ -971,38 +1075,61 @@ def _run_with_oom_backoff(
     on_backoff: Callable[[int, int], None] | None = None,
     fallback_fn: Callable[[int], Any] | None = None,
     on_fallback: Callable[[int], None] | None = None,
+    clear_cache: Callable[[], None] = _clear_vram,
 ) -> tuple[Any, int]:
+    """Halve working resolution on OOM, exiting `try/except` BEFORE cleanup & retry."""
     res = max(min_resolution, int(initial_resolution))
     while True:
+        oom_hit = False
+        oom_msg = ""
         try:
             return fn(res), res
         except Exception as exc:
             if not _is_oom_error(exc):
                 raise
-            _clear_vram()
+            oom_hit = True
+            oom_msg = str(exc)
+            exc.__traceback__ = None
+            del exc
+
+        # Exception block has exited: active frame references are gone; now reclaim VRAM/objects.
+        if oom_hit:
+            clear_cache()
             next_res = max(min_resolution, res // 2)
-            if next_res >= res:
-                if fallback_fn is not None:
-                    if on_fallback is not None:
-                        on_fallback(res)
-                    try:
-                        return fallback_fn(res), res
-                    except Exception as fb_exc:
-                        _clear_vram()
-                        if not _is_oom_error(fb_exc):
-                            raise
-                        raise RuntimeError(
-                            f"CUDA out of memory even at minimum resolution {res}px and "
-                            "smaller-active-region/chunked-camera fallback; "
-                            "aborting cleanly without truncating parent splats"
-                        ) from fb_exc
+            if next_res < res:
+                if on_backoff is not None:
+                    on_backoff(res, next_res)
+                res = next_res
+                continue
+
+            if fallback_fn is None:
                 raise RuntimeError(
                     f"CUDA out of memory even at minimum resolution {res}px; "
-                    "aborting cleanly without truncating parent splats"
-                ) from exc
-            if on_backoff is not None:
-                on_backoff(res, next_res)
-            res = next_res
+                    f"aborting cleanly without truncating parent splats ({oom_msg})"
+                )
+
+            if on_fallback is not None:
+                on_fallback(res)
+
+            fb_oom_hit = False
+            fb_oom_msg = ""
+            try:
+                return fallback_fn(res), res
+            except Exception as fb_exc:
+                if not _is_oom_error(fb_exc):
+                    raise
+                fb_oom_hit = True
+                fb_oom_msg = str(fb_exc)
+                fb_exc.__traceback__ = None
+                del fb_exc
+
+            if fb_oom_hit:
+                clear_cache()
+                raise RuntimeError(
+                    f"CUDA out of memory even at minimum resolution {res}px and "
+                    "smaller-active-region/chunked-camera fallback; "
+                    f"aborting cleanly without truncating parent splats ({fb_oom_msg})"
+                )
 
 
 def _should_use_real_view(
@@ -1017,6 +1144,45 @@ def _should_use_real_view(
         return True
     k = max(0, int(global_step_index))
     return math.floor((k + 1) * w + 1e-12) > math.floor(k * w + 1e-12)
+
+
+def _select_distill_view_step(
+    global_step_index: int,
+    real_step_idx: int,
+    enhanced_step_idx: int,
+    *,
+    num_real_views: int,
+    num_enhanced_views: int,
+    anchor_weight: float,
+) -> tuple[bool, int, int, int]:
+    """Select view with independent real/enhanced counters so all target pins receive uniform coverage."""
+    use_real = _should_use_real_view(
+        global_step_index, anchor_weight, has_enhanced_views=(num_enhanced_views > 0)
+    )
+    if use_real:
+        return True, real_step_idx % max(1, int(num_real_views)), real_step_idx + 1, enhanced_step_idx
+    return False, enhanced_step_idx % max(1, int(num_enhanced_views)), real_step_idx, enhanced_step_idx + 1
+
+
+def _reconcile_matched_holdout_eval(
+    *,
+    baseline_psnr: float | None,
+    baseline_config: tuple[int, bool],
+    eval_post: Callable[[int, bool], tuple[float | None, tuple[int, bool]]],
+    eval_baseline_at: Callable[[int, bool], tuple[float | None, tuple[int, bool]]],
+    on_reeval_baseline: Callable[[tuple[int, bool], tuple[int, bool]], None] | None = None,
+) -> tuple[float | None, float | None, tuple[int, bool]]:
+    """Run post-refine holdout eval and re-evaluate baseline at identical config if backoff changed it."""
+    refined_psnr, post_cfg = eval_post(baseline_config[0], baseline_config[1])
+    if refined_psnr is None or baseline_psnr is None:
+        return baseline_psnr, refined_psnr, post_cfg
+    if post_cfg != baseline_config:
+        if on_reeval_baseline is not None:
+            on_reeval_baseline(baseline_config, post_cfg)
+        baseline_psnr, matched_base_cfg = eval_baseline_at(post_cfg[0], post_cfg[1])
+        if matched_base_cfg != post_cfg:
+            refined_psnr, post_cfg = eval_post(matched_base_cfg[0], matched_base_cfg[1])
+    return baseline_psnr, refined_psnr, post_cfg
 
 
 def _is_pinhole_camera(cam: Any) -> bool:
@@ -1146,6 +1312,362 @@ def _select_active_region_indices(
     return indices
 
 
+_DIFIX_PIPELINE_CLASS_CACHE: dict[tuple[Any, Any], type[Any]] = {}
+
+
+def _get_difix_pipeline_class() -> type[Any]:
+    """Return concrete `DifixPipeline` class (installed `pipeline_difix` or built-in adapter)."""
+    for mod_name in ("pipeline_difix", "difix.pipeline_difix"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        cls = getattr(mod, "DifixPipeline", None)
+        if isinstance(cls, type) and callable(getattr(cls, "from_pretrained", None)):
+            return cls
+
+    import diffusers
+    import peft
+    import torch
+    import transformers
+
+    base_cls = getattr(diffusers, "DiffusionPipeline", None)
+    if not (isinstance(base_cls, type) and callable(getattr(base_cls, "from_pretrained", None))):
+        raise ImportError("diffusers.DiffusionPipeline with from_pretrained is required for DifixPipeline")
+
+    ddpm_cls = getattr(diffusers, "DDPMScheduler", None)
+    if ddpm_cls is None:
+        try:
+            ddpm_cls = getattr(importlib.import_module("diffusers.schedulers"), "DDPMScheduler", None)
+        except ImportError:
+            ddpm_cls = None
+    if not isinstance(ddpm_cls, type):
+        raise ImportError("diffusers.DDPMScheduler is required for nvidia/difix_ref")
+
+    vae_ip_cls = getattr(diffusers, "VaeImageProcessor", None)
+    if vae_ip_cls is None:
+        try:
+            vae_ip_cls = getattr(importlib.import_module("diffusers.image_processor"), "VaeImageProcessor", None)
+        except ImportError:
+            vae_ip_cls = None
+    if not isinstance(vae_ip_cls, type):
+        raise ImportError("diffusers.image_processor.VaeImageProcessor is required for DifixPipeline")
+
+    if not (
+        isinstance(getattr(transformers, "CLIPTextModel", None), type)
+        and isinstance(getattr(transformers, "CLIPTokenizer", None), type)
+    ):
+        raise ImportError("transformers.CLIPTextModel and CLIPTokenizer are required for DifixPipeline")
+    if not hasattr(peft, "LoraConfig"):
+        raise ImportError("peft.LoraConfig is required by nvidia/difix_ref custom VAE")
+
+    pipeline_output_cls: Any = None
+    try:
+        pipeline_output_cls = getattr(
+            importlib.import_module("diffusers.pipelines.stable_diffusion.pipeline_output"),
+            "StableDiffusionPipelineOutput",
+            None,
+        )
+    except ImportError:
+        pipeline_output_cls = None
+
+    cache_key = (base_cls, vae_ip_cls)
+    cached = _DIFIX_PIPELINE_CLASS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    class DifixPipeline(base_cls):  # type: ignore[misc,valid-type]
+        """Self-contained NVIDIA Difix3D+ (`nvidia/difix_ref`) single-step reference-conditioned pipeline."""
+
+        model_cpu_offload_seq = "text_encoder->unet->vae"
+        _optional_components = ["safety_checker", "feature_extractor", "image_encoder"]
+        _exclude_from_cpu_offload = ["safety_checker"]
+
+        def __init__(
+            self,
+            vae: Any,
+            text_encoder: Any,
+            tokenizer: Any,
+            unet: Any,
+            scheduler: Any,
+            safety_checker: Any = None,
+            feature_extractor: Any = None,
+            image_encoder: Any = None,
+            requires_safety_checker: bool = False,
+        ) -> None:
+            super().__init__()
+            if hasattr(self, "register_modules"):
+                self.register_modules(
+                    vae=vae,
+                    text_encoder=text_encoder,
+                    tokenizer=tokenizer,
+                    unet=unet,
+                    scheduler=scheduler,
+                    safety_checker=safety_checker,
+                    feature_extractor=feature_extractor,
+                    image_encoder=image_encoder,
+                )
+            else:
+                self.vae = vae
+                self.text_encoder = text_encoder
+                self.tokenizer = tokenizer
+                self.unet = unet
+                self.scheduler = scheduler
+                self.safety_checker = safety_checker
+                self.feature_extractor = feature_extractor
+                self.image_encoder = image_encoder
+
+            block_out = getattr(getattr(self.vae, "config", None), "block_out_channels", (128, 256, 512, 512))
+            self.vae_scale_factor = 2 ** (len(block_out) - 1)
+            self.image_processor = vae_ip_cls(vae_scale_factor=self.vae_scale_factor)
+            if hasattr(self, "register_to_config"):
+                self.register_to_config(requires_safety_checker=requires_safety_checker)
+
+        def enable_vae_slicing(self) -> None:
+            if hasattr(self.vae, "enable_slicing"):
+                self.vae.enable_slicing()
+
+        def enable_vae_tiling(self) -> None:
+            if hasattr(self.vae, "enable_tiling"):
+                self.vae.enable_tiling()
+
+        def __call__(
+            self,
+            prompt: str | Sequence[str] = "remove degradation",
+            image: Any = None,
+            ref_image: Any = None,
+            num_inference_steps: int = 1,
+            timesteps: Sequence[int] | None = None,
+            guidance_scale: float = 0.0,
+            generator: Any = None,
+            output_type: str = "pil",
+            return_dict: bool = True,
+            **kwargs: Any,
+        ) -> Any:
+            if image is None:
+                raise ValueError("DifixPipeline requires `image` input")
+            prompts = [prompt] if isinstance(prompt, str) else list(prompt)
+
+            device = getattr(self, "_execution_device", None) or getattr(self.unet, "device", None)
+            if device is None and hasattr(self.unet, "parameters"):
+                try:
+                    device = next(self.unet.parameters()).device
+                except StopIteration:
+                    device = "cpu"
+            if device is None:
+                device = "cpu"
+
+            unet_dtype = getattr(self.unet, "dtype", getattr(torch, "float32", None))
+            vae_dtype = getattr(self.vae, "dtype", unet_dtype)
+
+            with torch.inference_mode():
+                max_len = int(getattr(self.tokenizer, "model_max_length", 77))
+                text_inputs = self.tokenizer(
+                    prompts,
+                    padding="max_length",
+                    max_length=max_len,
+                    truncation=True,
+                    return_tensors="pt",
+                )
+                input_ids = text_inputs.input_ids
+                if hasattr(input_ids, "to"):
+                    input_ids = input_ids.to(device)
+                prompt_embeds = self.text_encoder(input_ids)[0]
+                if hasattr(prompt_embeds, "to"):
+                    prompt_embeds = prompt_embeds.to(device=device, dtype=unet_dtype)
+
+                img_t = self.image_processor.preprocess(image)
+                if hasattr(img_t, "to"):
+                    img_t = img_t.to(device=device, dtype=vae_dtype)
+                target_batch = int(img_t.shape[0])
+
+                if ref_image is not None:
+                    ref_t = self.image_processor.preprocess(ref_image)
+                    if hasattr(ref_t, "to"):
+                        ref_t = ref_t.to(device=device, dtype=vae_dtype)
+                    enc_in = torch.cat([img_t, ref_t], dim=0)
+                else:
+                    enc_in = img_t
+
+                enc_out = self.vae.encode(enc_in)
+                if hasattr(enc_out, "latent_dist"):
+                    latents = enc_out.latent_dist.sample(generator)
+                elif hasattr(enc_out, "latents"):
+                    latents = enc_out.latents
+                else:
+                    latents = enc_out
+
+                scaling_factor = float(getattr(getattr(self.vae, "config", None), "scaling_factor", 0.18215))
+                latents = latents * scaling_factor
+                if hasattr(latents, "to"):
+                    latents = latents.to(device=device, dtype=unet_dtype)
+
+                if ref_image is not None:
+                    prompt_embeds = torch.cat([prompt_embeds, prompt_embeds], dim=0)
+
+                if timesteps is not None:
+                    ts_list = [int(t) for t in timesteps]
+                    try:
+                        self.scheduler.set_timesteps(timesteps=ts_list, device=device)
+                    except TypeError:
+                        self.scheduler.set_timesteps(len(ts_list), device=device)
+                        self.scheduler.timesteps = torch.tensor(ts_list, device=device)
+                else:
+                    self.scheduler.set_timesteps(int(num_inference_steps), device=device)
+
+                for t in self.scheduler.timesteps:
+                    latent_model_input = self.scheduler.scale_model_input(latents, t)
+                    noise_pred = self.unet(
+                        latent_model_input,
+                        t,
+                        encoder_hidden_states=prompt_embeds,
+                        return_dict=False,
+                    )[0]
+                    latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+
+                if ref_image is not None:
+                    latents = latents[:target_batch]
+
+                vae_enc = getattr(self.vae, "encoder", None)
+                vae_dec = getattr(self.vae, "decoder", None)
+                if vae_enc is not None and vae_dec is not None and hasattr(vae_enc, "current_down_blocks"):
+                    down_blocks = vae_enc.current_down_blocks
+                    if ref_image is not None and isinstance(down_blocks, (list, tuple)):
+                        vae_dec.incoming_skip_acts = [b[:target_batch] for b in down_blocks]
+                    else:
+                        vae_dec.incoming_skip_acts = down_blocks
+
+                if output_type == "latent":
+                    decoded = latents
+                else:
+                    decode_in = latents / scaling_factor
+                    if hasattr(decode_in, "to"):
+                        decode_in = decode_in.to(dtype=vae_dtype)
+                    decoded = self.vae.decode(decode_in, return_dict=False)[0]
+                    if ref_image is not None and getattr(decoded, "shape", [target_batch])[0] > target_batch:
+                        decoded = decoded[:target_batch]
+                    if hasattr(decoded, "to") and hasattr(torch, "float32"):
+                        decoded = decoded.to(dtype=torch.float32)
+                    do_denorm = [True] * int(getattr(decoded, "shape", [target_batch])[0])
+                    decoded = self.image_processor.postprocess(
+                        decoded, output_type=output_type, do_denormalize=do_denorm
+                    )
+
+            if hasattr(self, "maybe_free_model_hooks"):
+                self.maybe_free_model_hooks()
+            if not return_dict:
+                return (decoded, None)
+            if pipeline_output_cls is not None:
+                return pipeline_output_cls(images=decoded, nsfw_content_detected=None)
+            return types.SimpleNamespace(images=decoded, nsfw_content_detected=None)
+
+    DifixPipeline.__name__ = "DifixPipeline"
+    DifixPipeline.__qualname__ = "DifixPipeline"
+    _DIFIX_PIPELINE_CLASS_CACHE[cache_key] = DifixPipeline
+    return DifixPipeline
+
+
+def _rasterize_camera_chunked_splats(
+    cpu_params: dict[str, Any],
+    w2c: Sequence[Sequence[float]],
+    *,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    rw: int,
+    rh: int,
+    sh_deg: int,
+    max_splats_per_chunk: int | None = None,
+    device: str = "cuda",
+) -> tuple[Any, Any]:
+    """Frustum-cull on CPU, depth-sort front-to-back, and alpha-composite chunked GPU splat uploads."""
+    import torch
+    import torch.nn.functional as F
+    from gsplat import rasterization
+
+    means = cpu_params["means"]
+    n = int(means.shape[0])
+    if n <= 0:
+        return (
+            torch.zeros((rh, rw, 3), dtype=torch.float32),
+            torch.zeros((rh, rw, 1), dtype=torch.float32),
+        )
+
+    w2c_cpu = torch.tensor(w2c, dtype=means.dtype)
+    p_cam = means @ w2c_cpu[:3, :3].T + w2c_cpu[:3, 3]
+    z = p_cam[:, 2]
+    safe_z = z.clamp(min=1e-4)
+    u = fx * (p_cam[:, 0] / safe_z) + cx
+    v = fy * (p_cam[:, 1] / safe_z) + cy
+    in_frustum = (
+        (z > 0.05)
+        & (u >= -0.25 * rw)
+        & (u <= 1.25 * rw)
+        & (v >= -0.25 * rh)
+        & (v <= 1.25 * rh)
+    )
+    vis_idx = torch.nonzero(in_frustum, as_tuple=False).reshape(-1)
+    if vis_idx.numel() == 0:
+        return (
+            torch.zeros((rh, rw, 3), dtype=torch.float32),
+            torch.zeros((rh, rw, 1), dtype=torch.float32),
+        )
+
+    order = torch.argsort(z[vis_idx], descending=False)
+    sorted_idx = vis_idx[order]
+    default_cap = max(1, min(500_000, (n + 1) // 2)) if n > 1 else 1
+    chunk_cap = max(1, int(max_splats_per_chunk)) if max_splats_per_chunk is not None else default_cap
+
+    accum_rgb = torch.zeros((rh, rw, 3), dtype=torch.float32)
+    accum_alpha = torch.zeros((rh, rw, 1), dtype=torch.float32)
+    transmittance = torch.ones((rh, rw, 1), dtype=torch.float32)
+
+    k_t = torch.tensor(
+        [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    w2c_t = torch.tensor(w2c, dtype=torch.float32, device=device)
+
+    with torch.no_grad():
+        total_vis = int(sorted_idx.numel())
+        for start in range(0, total_vis, chunk_cap):
+            c_idx = sorted_idx[start : start + chunk_cap]
+            c_gpu = {k: v[c_idx].to(device) for k, v in cpu_params.items()}
+            c_cols = _gsplat_colors(c_gpu)
+            c_qn = F.normalize(c_gpu["quats"], dim=-1)
+            c_se = torch.exp(c_gpu["scales"])
+            c_os = torch.sigmoid(c_gpu["opacities"])
+            ren, alp, _ = rasterization(
+                means=c_gpu["means"],
+                quats=c_qn,
+                scales=c_se,
+                opacities=c_os,
+                colors=c_cols,
+                viewmats=w2c_t[None],
+                Ks=k_t[None],
+                width=rw,
+                height=rh,
+                sh_degree=sh_deg,
+                packed=True,
+                radius_clip=3.0,
+            )
+            c_rgb = ren[0].detach().cpu().to(torch.float32)
+            c_alp = alp[0].detach().cpu().to(torch.float32).clamp(0.0, 1.0)
+            if c_alp.ndim == 2:
+                c_alp = c_alp.unsqueeze(-1)
+            accum_rgb = accum_rgb + transmittance * c_rgb
+            accum_alpha = accum_alpha + transmittance * c_alp
+            transmittance = transmittance * (1.0 - c_alp).clamp(0.0, 1.0)
+            del ren, alp, c_gpu, c_cols, c_qn, c_se, c_os
+            if device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    del k_t, w2c_t
+    return accum_rgb.clamp(0.0, 1.0), accum_alpha.clamp(0.0, 1.0)
+
+
 def _refine_eval_holdout(
     cpu_params: dict[str, Any],
     holdout_frames: Sequence[dict[str, Any]],
@@ -1153,17 +1675,47 @@ def _refine_eval_holdout(
     mres: int,
     *,
     chunked_camera: bool = False,
+    device: str = "cuda",
+    max_splats_per_chunk: int | None = None,
 ) -> float | None:
     """Standalone holdout PSNR evaluation helper; zero GPU tensors survive return."""
     if not holdout_frames:
         return None
+    import numpy as np
     import torch
     import torch.nn.functional as F
     from gsplat import rasterization
+    from PIL import Image
 
-    gpu_p = {k: v.to("cuda") for k, v in cpu_params.items()}
     psnrs: list[float] = []
     subset = holdout_frames[:4] if chunked_camera else holdout_frames[:8]
+    if chunked_camera:
+        effective_res = max(256, int(mres) // 2)
+        for hf in subset:
+            rw, rh, sc = _scaled_dims(hf["width"], hf["height"], effective_res)
+            rgb_cpu, _ = _rasterize_camera_chunked_splats(
+                cpu_params,
+                hf["worldToCamera"],
+                fx=hf["fx"] * sc,
+                fy=hf["fy"] * sc,
+                cx=hf["cx"] * sc,
+                cy=hf["cy"] * sc,
+                rw=rw,
+                rh=rh,
+                sh_deg=sh_deg,
+                max_splats_per_chunk=max_splats_per_chunk,
+                device=device,
+            )
+            with Image.open(hf["path"]) as im:
+                rgb_gt = im.convert("RGB")
+                if rgb_gt.size != (rw, rh):
+                    rgb_gt = rgb_gt.resize((rw, rh), Image.BILINEAR)
+                gt_cpu = torch.from_numpy(np.array(rgb_gt, dtype=np.uint8)).to(torch.float32) / 255.0
+            mse = float(((rgb_cpu.clamp(0, 1) - gt_cpu) ** 2).mean().item())
+            psnrs.append(-10.0 * math.log10(max(mse, 1e-8)))
+        return round(sum(psnrs) / len(psnrs), 2) if psnrs else None
+
+    gpu_p = {k: v.to(device) for k, v in cpu_params.items()}
     with torch.no_grad():
         cols = _gsplat_colors(gpu_p)
         qn = F.normalize(gpu_p["quats"], dim=-1)
@@ -1174,11 +1726,14 @@ def _refine_eval_holdout(
             k_t = torch.tensor(
                 [[hf["fx"] * sc, 0.0, hf["cx"] * sc], [0.0, hf["fy"] * sc, hf["cy"] * sc], [0.0, 0.0, 1.0]],
                 dtype=torch.float32,
-                device="cuda",
+                device=device,
             )
-            w2c_t = torch.tensor(hf["worldToCamera"], dtype=torch.float32, device="cuda")
-            gt = _load_gt_cuda(hf["path"], rw, rh)
-            extra_kw = {"radius_clip": 3.0} if chunked_camera else {}
+            w2c_t = torch.tensor(hf["worldToCamera"], dtype=torch.float32, device=device)
+            gt = _load_gt_cuda(hf["path"], rw, rh) if device == "cuda" else (
+                torch.from_numpy(
+                    np.array(Image.open(hf["path"]).convert("RGB").resize((rw, rh), Image.BILINEAR), dtype=np.uint8)
+                ).to(device=device, dtype=torch.float32)[None] / 255.0
+            )
             ren, _, _ = rasterization(
                 means=gpu_p["means"],
                 quats=qn,
@@ -1191,13 +1746,10 @@ def _refine_eval_holdout(
                 height=rh,
                 sh_degree=sh_deg,
                 packed=True,
-                **extra_kw,
             )
             mse = float(((ren[0].clamp(0, 1) - gt[0]) ** 2).mean().item())
             psnrs.append(-10.0 * math.log10(max(mse, 1e-8)))
             del ren, gt, k_t, w2c_t
-            if chunked_camera and torch.cuda.is_available():
-                torch.cuda.empty_cache()
     return round(sum(psnrs) / len(psnrs), 2) if psnrs else None
 
 
@@ -1209,8 +1761,14 @@ def _refine_phase_a_render(
     working_res: int,
     *,
     chunked_camera: bool = False,
+    device: str = "cuda",
+    max_splats_per_chunk: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[float]]:
-    """Standalone Phase A render helper; writes sequential integer-indexed files and leaks zero GPU tensors."""
+    """Standalone Phase A render helper; writes sequential integer-indexed files and leaks zero GPU tensors.
+
+    In `chunked_camera=True` fallback mode, reduces render resolution (`max(256, working_res // 2)`) and
+    streams depth-sorted frustum-culled splat chunks to GPU with front-to-back alpha compositing.
+    """
     import numpy as np
     import torch
     import torch.nn.functional as F
@@ -1219,7 +1777,38 @@ def _refine_phase_a_render(
 
     rendered_items: list[dict[str, Any]] = []
     round_voids: list[float] = []
-    gpu_p = {k: v.to("cuda") for k, v in cpu_params.items()}
+    if chunked_camera:
+        effective_res = max(256, int(working_res) // 2)
+        for cand_idx, cand in enumerate(candidates):
+            rw, rh, sc = _scaled_dims(cand["width"], cand["height"], effective_res)
+            rgb_cpu, alp_cpu = _rasterize_camera_chunked_splats(
+                cpu_params,
+                cand["worldToCamera"],
+                fx=cand["fx"] * sc,
+                fy=cand["fy"] * sc,
+                cx=cand["cx"] * sc,
+                cy=cand["cy"] * sc,
+                rw=rw,
+                rh=rh,
+                sh_deg=sh_deg,
+                max_splats_per_chunk=max_splats_per_chunk,
+                device=device,
+            )
+            rgb_u8 = (rgb_cpu.clamp(0, 1) * 255.0).to(torch.uint8).numpy()
+            alp_np = alp_cpu.squeeze(-1).clamp(0, 1).numpy().astype(np.float32)
+
+            vf = float((alp_np < 0.5).mean())
+            round_voids.append(vf)
+            ip = r_dir / f"render_{cand_idx:04d}.png"
+            ap = r_dir / f"render_{cand_idx:04d}_alpha.npy"
+            Image.fromarray(rgb_u8).save(ip)
+            np.save(ap, alp_np)
+            rendered_items.append(
+                {**cand, "candidateIndex": cand_idx, "renderPath": ip, "alphaPath": ap, "voidFraction": vf}
+            )
+        return rendered_items, round_voids
+
+    gpu_p = {k: v.to(device) for k, v in cpu_params.items()}
     with torch.no_grad():
         cols = _gsplat_colors(gpu_p)
         qn = F.normalize(gpu_p["quats"], dim=-1)
@@ -1230,10 +1819,9 @@ def _refine_phase_a_render(
             k_t = torch.tensor(
                 [[cand["fx"] * sc, 0.0, cand["cx"] * sc], [0.0, cand["fy"] * sc, cand["cy"] * sc], [0.0, 0.0, 1.0]],
                 dtype=torch.float32,
-                device="cuda",
+                device=device,
             )
-            w2c_t = torch.tensor(cand["worldToCamera"], dtype=torch.float32, device="cuda")
-            extra_kw = {"radius_clip": 3.0} if chunked_camera else {}
+            w2c_t = torch.tensor(cand["worldToCamera"], dtype=torch.float32, device=device)
             ren, alp, _ = rasterization(
                 means=gpu_p["means"],
                 quats=qn,
@@ -1246,13 +1834,10 @@ def _refine_phase_a_render(
                 height=rh,
                 sh_degree=sh_deg,
                 packed=True,
-                **extra_kw,
             )
             rgb_u8 = (ren[0].clamp(0, 1) * 255.0).to(torch.uint8).cpu().numpy()
             alp_np = alp[0].squeeze(-1).clamp(0, 1).cpu().numpy().astype(np.float32)
             del ren, alp, k_t, w2c_t
-            if chunked_camera and torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
             vf = float((alp_np < 0.5).mean())
             round_voids.append(vf)
@@ -1277,16 +1862,16 @@ def _refine_phase_b_enhance(
     working_res: int,
     low_vram: bool = False,
 ) -> list[dict[str, Any]]:
-    """Standalone Phase B enhance helper; loads/unloads bf16 diffuser cleanly and writes sequential integer filenames."""
+    """Standalone Phase B enhance helper; loads/unloads bf16 DifixPipeline cleanly and writes sequential integer filenames."""
     if model_id != "difix_ref":
         raise RuntimeError(f"Enhancer model {model_id!r} is not implemented in Colab runtime")
 
     import torch
-    from diffusers import DiffusionPipeline
     from PIL import Image
 
+    pipeline_cls = _get_difix_pipeline_class()
     hf_revision = (os.environ.get("SPLAT_DIFIX_REF_REVISION") or DIFIX_REF_HF_REVISION).strip() or DIFIX_REF_HF_REVISION
-    pipe = DiffusionPipeline.from_pretrained(
+    pipe = pipeline_cls.from_pretrained(
         "nvidia/difix_ref",
         revision=hf_revision,
         trust_remote_code=True,
@@ -1362,7 +1947,9 @@ def _refine_phase_c_distill(
     working_res: int,
     t0: float,
     active_region_fallback: bool = False,
-) -> tuple[dict[str, Any], int]:
+    real_step_start: int = 0,
+    enhanced_step_start: int = 0,
+) -> tuple[dict[str, Any], int, int, int]:
     """Standalone Phase C distill helper; returns ONLY CPU tensors + step count (zero GPU tensors survive)."""
     import torch
     import torch.nn.functional as F
@@ -1401,20 +1988,28 @@ def _refine_phase_c_distill(
         )
         strat_state = strategy.initialize_state()
 
+    real_step_idx = max(0, int(real_step_start))
+    enhanced_step_idx = max(0, int(enhanced_step_start))
+
     for lstep in range(round_steps):
         global_idx = global_step_start + lstep
-        use_real = _should_use_real_view(
-            global_idx, anchor_weight, has_enhanced_views=bool(enhanced_items)
+        use_real, view_idx, real_step_idx, enhanced_step_idx = _select_distill_view_step(
+            global_idx,
+            real_step_idx,
+            enhanced_step_idx,
+            num_real_views=len(train_frames),
+            num_enhanced_views=len(enhanced_items),
+            anchor_weight=anchor_weight,
         )
         if use_real:
-            fr = train_frames[global_idx % len(train_frames)]
+            fr = train_frames[view_idx]
             rw, rh, sc = _scaled_dims(fr["width"], fr["height"], working_res)
             gt = _load_gt_cuda(fr["path"], rw, rh)
             fx, fy, cx, cy = fr["fx"] * sc, fr["fy"] * sc, fr["cx"] * sc, fr["cy"] * sc
             w2c_t = torch.tensor(fr["worldToCamera"], dtype=torch.float32, device="cuda")
             cam_nm = fr["name"]
         else:
-            cand = enhanced_items[global_idx % len(enhanced_items)]
+            cand = enhanced_items[view_idx]
             rw, rh, sc = _scaled_dims(cand["width"], cand["height"], working_res)
             gt = _load_gt_cuda(cand["enhancedPath"], rw, rh)
             fx, fy, cx, cy = cand["fx"] * sc, cand["fy"] * sc, cand["cx"] * sc, cand["cy"] * sc
@@ -1515,7 +2110,12 @@ def _refine_phase_c_distill(
     else:
         updated_cpu = {k: v.detach().cpu().clone() for k, v in params.items()}
 
-    return updated_cpu, round_steps
+    return (
+        updated_cpu,
+        round_steps,
+        real_step_idx - max(0, int(real_step_start)),
+        enhanced_step_idx - max(0, int(enhanced_step_start)),
+    )
 
 
 def run_refine(submission: dict[str, Any]) -> None:
@@ -1537,7 +2137,7 @@ def run_refine(submission: dict[str, Any]) -> None:
             f"(supported: {sorted(COLAB_SUPPORTED_REFINE_MODELS)})"
         )
 
-    pkgs = ["pycolmap", "gsplat", "pytorch-msssim", "pillow", "diffusers", "transformers", "accelerate"]
+    pkgs = ["pycolmap", "gsplat", "pytorch-msssim", "pillow", "diffusers", "transformers", "accelerate", "peft"]
     ensure_packages(pkgs)
 
     import pycolmap
@@ -1671,21 +2271,52 @@ def run_refine(submission: dict[str, Any]) -> None:
         })
 
     working_res = 1600
+
+    def _eval_holdout_with_config(
+        eval_params: dict[str, Any],
+        phase_label: str,
+        start_res: int,
+        force_chunked: bool,
+    ) -> tuple[float | None, tuple[int, bool]]:
+        used_chunked = bool(force_chunked)
+
+        def _mark_fallback(res: int) -> None:
+            nonlocal used_chunked
+            used_chunked = True
+            _warn_fallback(phase_label, res)
+
+        if force_chunked:
+            val, final_res = _run_with_oom_backoff(
+                lambda res: _refine_eval_holdout(eval_params, holdout_frames, sh_deg, res, chunked_camera=True),
+                initial_resolution=start_res,
+                min_resolution=512,
+                on_backoff=lambda o, n: _warn_backoff(phase_label, o, n),
+            )
+            return val, (final_res, True)
+
+        val, final_res = _run_with_oom_backoff(
+            lambda res: _refine_eval_holdout(eval_params, holdout_frames, sh_deg, res, chunked_camera=False),
+            initial_resolution=start_res,
+            min_resolution=512,
+            on_backoff=lambda o, n: _warn_backoff(phase_label, o, n),
+            fallback_fn=lambda res: _refine_eval_holdout(eval_params, holdout_frames, sh_deg, res, chunked_camera=True),
+            on_fallback=_mark_fallback,
+        )
+        return val, (final_res, used_chunked)
+
     _reset_vram_peak()
-    baseline_psnr, working_res = _run_with_oom_backoff(
-        lambda res: _refine_eval_holdout(cpu_params, holdout_frames, sh_deg, res, chunked_camera=False),
-        initial_resolution=working_res,
-        min_resolution=512,
-        on_backoff=lambda o, n: _warn_backoff("baseline eval", o, n),
-        fallback_fn=lambda res: _refine_eval_holdout(cpu_params, holdout_frames, sh_deg, res, chunked_camera=True),
-        on_fallback=lambda r: _warn_fallback("baseline eval", r),
+    baseline_psnr, baseline_eval_cfg = _eval_holdout_with_config(
+        cpu_params, "baseline eval", working_res, False
     )
+    working_res = baseline_eval_cfg[0]
     _emit_vram_checkpoint("baseline_eval")
 
     num_rounds = max(1, len(rounds_cands))
     steps_per_round = max(1, total_steps // num_rounds)
     plane_weight = {"conservative": 0.05, "balanced": 0.15, "aggressive": 0.30}.get(strength, 0.15)
     global_step = 0
+    real_step_cursor = 0
+    enhanced_step_cursor = 0
     void_fracs: list[float] = []
     t0 = time.monotonic()
 
@@ -1728,7 +2359,7 @@ def run_refine(submission: dict[str, Any]) -> None:
         # Phase C: Anchored gsplat distillation via standalone helper with OBB surface plane loss & OOM backoff.
         round_steps = (total_steps - global_step) if r_idx == num_rounds - 1 else steps_per_round
         _reset_vram_peak()
-        (cpu_params, steps_done), working_res = _run_with_oom_backoff(
+        (cpu_params, steps_done, real_done, enh_done), working_res = _run_with_oom_backoff(
             lambda res: _refine_phase_c_distill(
                 cpu_params=cpu_params,
                 sh_deg=sh_deg,
@@ -1749,6 +2380,8 @@ def run_refine(submission: dict[str, Any]) -> None:
                 working_res=res,
                 t0=t0,
                 active_region_fallback=False,
+                real_step_start=real_step_cursor,
+                enhanced_step_start=enhanced_step_cursor,
             ),
             initial_resolution=working_res,
             min_resolution=512,
@@ -1773,21 +2406,49 @@ def run_refine(submission: dict[str, Any]) -> None:
                 working_res=res,
                 t0=t0,
                 active_region_fallback=True,
+                real_step_start=real_step_cursor,
+                enhanced_step_start=enhanced_step_cursor,
             ),
             on_fallback=lambda r: _warn_fallback("distill", r),
         )
         global_step += steps_done
+        real_step_cursor += real_done
+        enhanced_step_cursor += enh_done
         _emit_vram_checkpoint(f"round_{r_idx}_distill")
 
+    def _eval_post_at(target_res: int, target_chunked: bool) -> tuple[float | None, tuple[int, bool]]:
+        start_r = min(working_res, target_res) if not target_chunked else target_res
+        return _eval_holdout_with_config(cpu_params, "post-refine eval", start_r, target_chunked)
+
+    def _reeval_baseline_at(target_res: int, target_chunked: bool) -> tuple[float | None, tuple[int, bool]]:
+        base_params, base_sh = _load_ply_to_cpu_params(input_ply)
+        try:
+            if base_sh != sh_deg:
+                base_sh = sh_deg
+            return _eval_holdout_with_config(base_params, "baseline re-eval", target_res, target_chunked)
+        finally:
+            del base_params
+            _clear_vram()
+
     _reset_vram_peak()
-    refined_psnr, working_res = _run_with_oom_backoff(
-        lambda res: _refine_eval_holdout(cpu_params, holdout_frames, sh_deg, res, chunked_camera=False),
-        initial_resolution=working_res,
-        min_resolution=512,
-        on_backoff=lambda o, n: _warn_backoff("post-refine eval", o, n),
-        fallback_fn=lambda res: _refine_eval_holdout(cpu_params, holdout_frames, sh_deg, res, chunked_camera=True),
-        on_fallback=lambda r: _warn_fallback("post-refine eval", r),
+    baseline_psnr, refined_psnr, final_eval_cfg = _reconcile_matched_holdout_eval(
+        baseline_psnr=baseline_psnr,
+        baseline_config=baseline_eval_cfg,
+        eval_post=_eval_post_at,
+        eval_baseline_at=_reeval_baseline_at,
+        on_reeval_baseline=lambda old_cfg, new_cfg: emit(
+            {
+                "kind": "log",
+                "phase": "refining",
+                "subphase": "refine:eval_reconcile",
+                "detail": (
+                    f"Re-evaluating baseline holdout PSNR at {new_cfg[0]}px "
+                    f"(chunked={new_cfg[1]}) to match post-refine eval (was {old_cfg[0]}px, chunked={old_cfg[1]})"
+                ),
+            }
+        ),
     )
+    working_res = final_eval_cfg[0]
     _emit_vram_checkpoint("post_eval")
 
     delta = round(refined_psnr - baseline_psnr, 2) if (refined_psnr is not None and baseline_psnr is not None) else None
@@ -1812,6 +2473,7 @@ def run_refine(submission: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    exit_code = 0
     try:
         sub = json.loads((INPUT_DIR / "submission.json").read_text(encoding="utf-8"))
         stage = sub.get("stage")
@@ -1824,10 +2486,17 @@ def main() -> None:
         else:
             raise ValueError(f"Unsupported job stage: {stage!r}")
     except Exception as exc:
-        emit({"kind": "failed", "phase": "failed", "detail": redact_secrets(str(exc))})
-        raise
+        safe_detail = redact_secrets(str(exc))
+        safe_tb = redact_secrets(traceback.format_exc())
+        emit({"kind": "failed", "phase": "failed", "detail": safe_detail})
+        sys.stderr.write(safe_tb)
+        sys.stderr.flush()
+        exit_code = 1
     finally:
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
         DONE_PATH.write_text("1", encoding="utf-8")
+    if exit_code:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

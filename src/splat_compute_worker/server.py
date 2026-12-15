@@ -22,6 +22,7 @@ from .protocol import (
     MAX_PUT_CHUNK_BYTES,
     PROTOCOL_VERSION,
     TERMINAL_STATES,
+    redact_secrets_in_obj,
     utc_now_iso,
 )
 from .runners import JobRunner
@@ -50,7 +51,8 @@ class RotatingJSONLLogger:
         self._lock = threading.Lock()
 
     def write(self, record: dict[str, Any]) -> None:
-        raw = (json.dumps({"ts": utc_now_iso(), **record}, separators=(",", ":")) + "\n").encode("utf-8")
+        safe_record = redact_secrets_in_obj(record)
+        raw = (json.dumps({"ts": utc_now_iso(), **safe_record}, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
             try:
                 self.log_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)

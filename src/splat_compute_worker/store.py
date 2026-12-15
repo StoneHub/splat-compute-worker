@@ -24,6 +24,7 @@ from .protocol import (
     safe_resolve_under,
     sha256_file,
     utc_now_iso,
+    validate_job_id,
     validate_job_submission,
     validate_relative_path,
     validate_sha256_hex,
@@ -100,6 +101,20 @@ def _sha256_regular_nofollow(path: Path, chunk_size: int = 1024 * 1024) -> str:
                 break
             digest.update(block)
     return digest.hexdigest()
+
+
+def _has_duplicate_manifest_entries(files: Any) -> bool:
+    if not isinstance(files, list):
+        return False
+    seen: set[tuple[str, str]] = set()
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        key = (str(item.get("role", "")), str(item.get("relativePath", "")))
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
 
 
 class JobConflictError(RuntimeError):
@@ -324,15 +339,28 @@ class JobStore:
         allowed_refine_models: Collection[str] | None = None,
     ) -> tuple[JobRecord, bool]:
         """Create a job or idempotently return an existing one. Returns (record, created)."""
-        submission = validate_job_submission(
-            raw_payload,
-            allowed_refine_models=allowed_refine_models,
-            max_splat_file_bytes=self.max_splat_file_bytes,
-        )
-        job_id = submission["jobId"] or str(uuid.uuid4())
-        submission["jobId"] = job_id
+        raw_stage = str(raw_payload.get("stage", "")).strip() if isinstance(raw_payload, dict) else ""
+        raw_job_id = validate_job_id(raw_payload.get("jobId")) if isinstance(raw_payload, dict) else None
 
         with self._lock:
+            existing = self._jobs.get(raw_job_id) if raw_job_id else None
+            # Check persisted job idempotency lookup before rejecting historical duplicate-manifest retries
+            # for legacy reconstruct/train jobs (brand-new jobs and stage='refine' always reject duplicates).
+            allow_legacy_dups = (
+                existing is not None
+                and raw_stage in ("reconstruct", "train")
+                and existing.submission.get("stage") == raw_stage
+                and _has_duplicate_manifest_entries(existing.submission.get("files"))
+            )
+            submission = validate_job_submission(
+                raw_payload,
+                allowed_refine_models=allowed_refine_models,
+                max_splat_file_bytes=self.max_splat_file_bytes,
+                allow_duplicate_manifests=allow_legacy_dups,
+            )
+            job_id = submission["jobId"] or str(uuid.uuid4())
+            submission["jobId"] = job_id
+
             existing = self._jobs.get(job_id)
             if existing is not None:
                 if existing.submission != submission:

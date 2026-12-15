@@ -54,28 +54,124 @@ VALID_EVENT_KINDS = frozenset(
 )
 
 
+_RAW_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"
+)
+
+_SENSITIVE_KEY_EXACT = frozenset(
+    {
+        "token",
+        "authorization",
+        "proxy_authorization",
+        "api_key",
+        "apikey",
+        "proxy_token",
+        "proxytoken",
+        "secret",
+        "jwt",
+        "password",
+        "passwd",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "bearer_token",
+        "client_secret",
+        "private_key",
+        "colab_runtime_proxy_token",
+        "x_api_key",
+        "x_auth_token",
+        "x_colab_runtime_proxy_token",
+    }
+)
+_SENSITIVE_KEY_SUFFIXES = (
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_api_key",
+    "_apikey",
+    "_jwt",
+    "_authorization",
+    "_private_key",
+)
+_SENSITIVE_KEY_PREFIXES = (
+    "secret_",
+    "api_key_",
+    "proxy_token_",
+    "auth_token_",
+)
+
 _SECRET_PATTERNS = (
-    (re.compile(r"(colab-runtime-proxy-token=)[^\s&\"']+", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"(Bearer\s+)\S+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(colab-runtime-proxy-token=)(?!\[REDACTED\])[^\s&\"'}\]\\]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"((?:Bearer|Basic)\s+)(?!\[REDACTED\])[^\s\"'}\]\\,;]+", re.IGNORECASE), r"\1[REDACTED]"),
     (
         re.compile(
-            r"\b((?:access_token|refresh_token|id_token|auth_token|token)\s*=\s*)[^&\s\"']+",
+            r'(["\'](?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|'
+            r'bearer[_-]?token|proxy[_-]?token|colab[-_]runtime[-_]proxy[-_]token|'
+            r'api[_-]?key|x[-_]api[-_]key|x[-_]auth[-_]token|authorization|'
+            r'proxy[-_]authorization|client[_-]?secret|private[_-]?key|'
+            r'secret|jwt|password|passwd|token)["\']\s*:\s*["\'])(?!\[REDACTED\])[^"\']+(["\'])',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]\2",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_-])((?:authorization|proxy-authorization|x-api-key|x-auth-token|"
+            r"x-colab-runtime-proxy-token)\s*:\s*)(?!Bearer\s+|Basic\s+|\[REDACTED\])[^\s,;\"'}\]\\]+",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
     ),
     (
         re.compile(
-            r'("(?:access_token|refresh_token|id_token|auth_token|token)"\s*:\s*")[^"]+"',
+            r"(?<![A-Za-z0-9_-])((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
+            r"bearer[_-]?token|proxy[_-]?token|api[_-]?key|client[_-]?secret|"
+            r"private[_-]?key|secret|jwt|password|passwd|token)\s*=\s*)(?!\[REDACTED\])[^&\s\"'}\]\\,;]+",
             re.IGNORECASE,
         ),
-        r'\1[REDACTED]"',
+        r"\1[REDACTED]",
     ),
+    (_RAW_JWT_RE, "[REDACTED]"),
 )
 
 
+def _is_sensitive_key(key: Any) -> bool:
+    """Return True if a mapping key names a secret/credential/token field."""
+    if not isinstance(key, str):
+        return False
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip())
+    norm = re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
+    if not norm:
+        return False
+    if norm in _SENSITIVE_KEY_EXACT:
+        return True
+    if norm.endswith(_SENSITIVE_KEY_SUFFIXES):
+        return True
+    if norm.startswith(_SENSITIVE_KEY_PREFIXES):
+        return True
+    return False
+
+
+def _redact_sensitive_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return "[REDACTED]" if value else ""
+    if isinstance(value, (bytes, bytearray, int, float)):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {k: _redact_sensitive_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_sensitive_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_sensitive_value(v) for v in value)
+    return "[REDACTED]"
+
+
 def redact_secrets(text: str) -> str:
-    """Strip proxy/auth/OAuth tokens from CLI/error output before it reaches events, status, or logs."""
+    """Strip proxy/auth/OAuth/JWT/API tokens from CLI/error/traceback text before it reaches events, status, or logs."""
     result = str(text)
     for pat, repl in _SECRET_PATTERNS:
         result = pat.sub(repl, result)
@@ -83,11 +179,17 @@ def redact_secrets(text: str) -> str:
 
 
 def redact_secrets_in_obj(value: Any) -> Any:
-    """Recursively redact secrets in strings nested inside dicts/lists."""
+    """Recursively redact secrets in structured dict keys and strings nested inside dicts/lists."""
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, dict):
-        return {k: redact_secrets_in_obj(v) for k, v in value.items()}
+        redacted: dict[Any, Any] = {}
+        for k, v in value.items():
+            if _is_sensitive_key(k):
+                redacted[k] = _redact_sensitive_value(v)
+            else:
+                redacted[k] = redact_secrets_in_obj(v)
+        return redacted
     if isinstance(value, list):
         return [redact_secrets_in_obj(v) for v in value]
     if isinstance(value, tuple):
@@ -479,6 +581,7 @@ def validate_job_submission(
     *,
     allowed_refine_models: Collection[str] | None = None,
     max_splat_file_bytes: int = DEFAULT_MAX_SPLAT_FILE_BYTES,
+    allow_duplicate_manifests: bool = False,
 ) -> dict[str, Any]:
     """Validate a POST /v1/jobs payload and normalize defaults.
 
@@ -502,13 +605,15 @@ def validate_job_submission(
         for item in raw_files
     ]
 
-    # Enforce canonical unique manifest keys across all roles.
-    seen_keys: set[tuple[str, str]] = set()
-    for item in files:
-        key = (item["role"], item["relativePath"])
-        if key in seen_keys:
-            raise ValueError(f"Duplicate file manifest entry: {item['role']}:{item['relativePath']!r}")
-        seen_keys.add(key)
+    # Enforce canonical unique manifest keys across all roles for stage='refine' and brand-new jobs.
+    # Persisted historical legacy reconstruct/train idempotency retries may pass allow_duplicate_manifests=True.
+    if stage == "refine" or not allow_duplicate_manifests:
+        seen_keys: set[tuple[str, str]] = set()
+        for item in files:
+            key = (item["role"], item["relativePath"])
+            if key in seen_keys:
+                raise ValueError(f"Duplicate file manifest entry: {item['role']}:{item['relativePath']!r}")
+            seen_keys.add(key)
 
     splat_files = [f for f in files if f["role"] == "splat"]
     if stage == "refine":

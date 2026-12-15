@@ -21,6 +21,8 @@ from splat_compute_worker import remote_payload
 from splat_compute_worker.colab_bridge import ColabBridgeConfig, ColabBridgeRunner
 from splat_compute_worker.preview import write_sh0_preview_ply
 from splat_compute_worker.protocol import (
+    redact_secrets,
+    redact_secrets_in_obj,
     sha256_bytes,
     validate_job_submission,
 )
@@ -32,14 +34,18 @@ from splat_compute_worker.refine import (
     camera_center_from_w2c,
     compute_alpha_void_fraction,
     execute_sequential_refine_rounds,
+    get_difix_pipeline_class,
+    is_cuda_enhancer_installed,
     mask_points_in_surface_obb,
     matrix_to_quat_xyzw,
     parse_ply_header,
     point_in_surface_obb,
     quat_slerp_xyzw,
     quat_xyzw_to_matrix,
+    reconcile_matched_holdout_eval,
     resolve_difix_ref_revision,
     run_with_oom_resolution_backoff,
+    select_distill_view_step,
     should_use_real_view,
     split_holdout_indices,
     validate_rigid_w2c_matrix,
@@ -888,11 +894,14 @@ def test_remote_payload_explicit_refine_dispatch(tmp_path: Path, monkeypatch):
     assert called == ["refine"]
     assert (out_dir / "DONE").exists()
 
-    # Unknown stage must fail explicitly rather than falling through to train!
+    # Unknown stage must fail explicitly rather than falling through to train, exiting cleanly without raw raise!
     (in_dir / "submission.json").write_text(json.dumps({"stage": "bogus"}), encoding="utf-8")
-    with pytest.raises(ValueError, match="Unsupported job stage"):
+    with pytest.raises(SystemExit) as exit_info:
         remote_payload.main()
+    assert exit_info.value.code == 1
     assert called == ["refine"]
+    ev_lines = [json.loads(ln) for ln in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(ev.get("kind") == "failed" and "Unsupported job stage" in ev.get("detail", "") for ev in ev_lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1469,7 +1478,7 @@ def test_oom_backoff_smaller_active_region_fallback_both_runners():
             )
 
 
-def test_raw_exceptions_and_remote_events_redact_secrets(tmp_path: Path, monkeypatch):
+def test_raw_exceptions_and_remote_events_redact_secrets(tmp_path: Path, monkeypatch, capsys):
     # 1. JobRunner._run_wrapper redacts secrets from uncaught execute() exceptions.
     store = JobStore(tmp_path / "redact-runner")
     rec, _ = store.create_or_get_job(
@@ -1530,11 +1539,18 @@ def test_raw_exceptions_and_remote_events_redact_secrets(tmp_path: Path, monkeyp
         ),
     )
     (in_dir / "submission.json").write_text(json.dumps({"stage": "train"}), encoding="utf-8")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(SystemExit) as exit_info:
         remote_payload.main()
+    assert exit_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "SECRET_JWT" not in captured.out and "SECRET_TOKEN" not in captured.out
+    assert "SECRET_JWT" not in captured.err and "SECRET_TOKEN" not in captured.err
+    assert "[REDACTED]" in captured.err
+    assert "[REDACTED]]" not in captured.err
     rp_events = (out_dir / "events.jsonl").read_text(encoding="utf-8")
     assert "SECRET_JWT" not in rp_events
     assert "SECRET_TOKEN" not in rp_events
+    assert "[REDACTED]]" not in rp_events
     assert rp_events.count("[REDACTED]") >= 2
 
     # 3. ColabBridgeRunner redacts secrets in forwarded remote failed events too.
@@ -1853,23 +1869,51 @@ def test_difix_ref_revision_pin_and_runtime_revalidation(tmp_path: Path, monkeyp
             recorded_load["progress_disabled"] = disable
 
     class FakeDiffusionPipeline:
-        @staticmethod
-        def from_pretrained(repo_id: str, **kwargs: Any) -> FakePipe:
+        @classmethod
+        def from_pretrained(cls, repo_id: str, **kwargs: Any) -> FakePipe:
+            recorded_load["cls"] = cls
             recorded_load["repo_id"] = repo_id
             recorded_load["kwargs"] = kwargs
             return FakePipe()
 
+    class FakeVaeImageProcessor:
+        def __init__(self, vae_scale_factor: int = 8) -> None:
+            self.vae_scale_factor = vae_scale_factor
+
+    class FakeDDPMScheduler:
+        pass
+
+    class FakeCLIPTextModel:
+        pass
+
+    class FakeCLIPTokenizer:
+        pass
+
     fake_torch = types.SimpleNamespace(
         bfloat16="bf16",
         float16="fp16",
+        float32="fp32",
         cuda=types.SimpleNamespace(is_available=lambda: False),
     )
-    fake_diffusers = types.SimpleNamespace(DiffusionPipeline=FakeDiffusionPipeline)
+    fake_diffusers = types.SimpleNamespace(
+        DiffusionPipeline=FakeDiffusionPipeline,
+        DDPMScheduler=FakeDDPMScheduler,
+        VaeImageProcessor=FakeVaeImageProcessor,
+    )
+    fake_transformers = types.SimpleNamespace(
+        CLIPTextModel=FakeCLIPTextModel,
+        CLIPTokenizer=FakeCLIPTokenizer,
+    )
+    fake_peft = types.SimpleNamespace(LoraConfig=object)
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
 
     enh = DifixRefEnhancer(hf_revision=DIFIX_REF_HF_REVISION)
     enh.load(device="cuda", dtype="bfloat16", low_vram=True)
+    assert recorded_load["cls"].__name__ == "DifixPipeline"
+    assert recorded_load["cls"] is not FakeDiffusionPipeline
     assert recorded_load["repo_id"] == "nvidia/difix_ref"
     assert recorded_load["kwargs"]["revision"] == DIFIX_REF_HF_REVISION
     assert recorded_load["kwargs"]["trust_remote_code"] is True
@@ -1944,4 +1988,842 @@ def test_http_v1_spec_difix_ref_doc_example_matches_validation():
     roles = {f["role"] for f in normalized["files"]}
     assert roles == {"splat", "capture", "reconstruction"}
     assert normalized["refineConfig"]["model"] == "difix_ref"
+
+
+# ---------------------------------------------------------------------------
+# 8. Astra Round 2 Regression Tests (All 6 Findings)
+# ---------------------------------------------------------------------------
+
+
+def test_difix_pipeline_loader_invocation_and_capability_gate(monkeypatch):
+    import contextlib
+    import sys
+    import types
+
+    # Lightweight fake tensor supporting concat, indexing, arithmetic, and .to().
+    class FakeTensor:
+        def __init__(self, rows: list[list[float]]) -> None:
+            self.rows = [list(r) for r in rows]
+
+        @property
+        def shape(self) -> tuple[int, int]:
+            return (len(self.rows), len(self.rows[0]) if self.rows else 0)
+
+        def to(self, *args: Any, **kwargs: Any) -> "FakeTensor":
+            return self
+
+        def __mul__(self, scalar: float) -> "FakeTensor":
+            return FakeTensor([[v * scalar for v in r] for r in self.rows])
+
+        def __truediv__(self, scalar: float) -> "FakeTensor":
+            return FakeTensor([[v / scalar for v in r] for r in self.rows])
+
+        def __getitem__(self, sl: Any) -> "FakeTensor":
+            res = self.rows[sl]
+            return FakeTensor(res if isinstance(res, list) and res and isinstance(res[0], list) else [res])
+
+    def _fake_cat(tensors: list[FakeTensor], dim: int = 0) -> FakeTensor:
+        assert dim == 0
+        merged: list[list[float]] = []
+        for t in tensors:
+            merged.extend(t.rows)
+        return FakeTensor(merged)
+
+    recorded: dict[str, Any] = {}
+
+    class FakeDiffusionPipeline:
+        @classmethod
+        def from_pretrained(cls, repo_id: str, **kwargs: Any) -> Any:
+            # Generic DiffusionPipeline.from_pretrained would crash on unknown _class_name="DifixPipeline"!
+            if cls is FakeDiffusionPipeline:
+                raise AttributeError("module 'diffusers' has no attribute 'DifixPipeline'")
+            recorded["from_pretrained_cls"] = cls
+            recorded["repo_id"] = repo_id
+            recorded["kwargs"] = kwargs
+            return cls(
+                vae=fake_vae,
+                text_encoder=fake_text_encoder,
+                tokenizer=fake_tokenizer,
+                unet=fake_unet,
+                scheduler=fake_scheduler,
+            )
+
+        def to(self, device: str) -> Any:
+            self._execution_device = device
+            return self
+
+        def set_progress_bar_config(self, disable: bool = True) -> None:
+            recorded["progress_disabled"] = disable
+
+    class FakeVaeImageProcessor:
+        def __init__(self, vae_scale_factor: int = 8) -> None:
+            self.vae_scale_factor = vae_scale_factor
+
+        def preprocess(self, image: Any) -> FakeTensor:
+            return FakeTensor([[float(image)]])
+
+        def postprocess(self, tensor: FakeTensor, output_type: str = "pil", do_denormalize: Any = None) -> list[str]:
+            recorded["postprocess_batch"] = tensor.shape[0]
+            return [f"enhanced:{r[0]:.2f}" for r in tensor.rows]
+
+    class FakeDDPMScheduler:
+        def __init__(self) -> None:
+            self.config = types.SimpleNamespace(steps_offset=1, clip_sample=False)
+            self.timesteps: list[int] = []
+
+        def set_timesteps(self, timesteps: list[int] | None = None, device: Any = None, **kw: Any) -> None:
+            self.timesteps = list(timesteps or [199])
+
+        def scale_model_input(self, latents: FakeTensor, t: int) -> FakeTensor:
+            return latents
+
+        def step(self, noise_pred: FakeTensor, t: int, latents: FakeTensor, return_dict: bool = False) -> tuple[FakeTensor]:
+            recorded["sched_step_batch"] = latents.shape[0]
+            recorded["sched_timestep"] = t
+            return (latents,)
+
+    class FakeVAE:
+        def __init__(self) -> None:
+            self.config = types.SimpleNamespace(block_out_channels=(128, 256, 512, 512), scaling_factor=0.5)
+            self.dtype = "fp32"
+            self.encoder = types.SimpleNamespace(current_down_blocks=[])
+            self.decoder = types.SimpleNamespace(incoming_skip_acts=None)
+
+        def encode(self, x: FakeTensor) -> Any:
+            recorded["vae_encode_batch"] = x.shape[0]
+            # Store 2-item down blocks matching concat([image, ref_image])
+            self.encoder.current_down_blocks = [FakeTensor([[10.0], [20.0]])]
+            return types.SimpleNamespace(latents=x)
+
+        def decode(self, z: FakeTensor, return_dict: bool = False) -> tuple[FakeTensor]:
+            recorded["vae_decode_batch"] = z.shape[0]
+            recorded["decoder_skip_batches"] = [b.shape[0] for b in self.decoder.incoming_skip_acts]
+            return (z,)
+
+    class FakeUNet:
+        def __init__(self) -> None:
+            self.config = types.SimpleNamespace(sample_size=64)
+            self.dtype = "bf16"
+            self.device = "cuda"
+
+        def __call__(self, latents: FakeTensor, t: int, encoder_hidden_states: FakeTensor, return_dict: bool = False) -> tuple[FakeTensor]:
+            recorded["unet_latent_batch"] = latents.shape[0]
+            recorded["unet_prompt_batch"] = encoder_hidden_states.shape[0]
+            return (latents,)
+
+    class FakeTokenizer:
+        model_max_length = 77
+
+        def __call__(self, prompts: Any, **kw: Any) -> Any:
+            return types.SimpleNamespace(input_ids=FakeTensor([[1.0]]))
+
+    fake_vae = FakeVAE()
+    fake_unet = FakeUNet()
+    fake_scheduler = FakeDDPMScheduler()
+    fake_text_encoder = lambda ids: (FakeTensor([[1.0]]),)
+    fake_tokenizer = FakeTokenizer()
+
+    fake_torch = types.SimpleNamespace(
+        bfloat16="bf16",
+        float16="fp16",
+        float32="fp32",
+        cat=_fake_cat,
+        tensor=lambda vals, **kw: list(vals),
+        inference_mode=lambda: contextlib.nullcontext(),
+        cuda=types.SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None),
+    )
+    fake_gsplat = types.SimpleNamespace(rasterization=lambda **kw: None)
+    fake_transformers = types.SimpleNamespace(CLIPTextModel=type("CLIPTextModel", (), {}), CLIPTokenizer=type("CLIPTokenizer", (), {}))
+    fake_peft = types.SimpleNamespace(LoraConfig=type("LoraConfig", (), {}))
+    fake_diffusers_full = types.SimpleNamespace(
+        DiffusionPipeline=FakeDiffusionPipeline,
+        DDPMScheduler=FakeDDPMScheduler,
+        VaeImageProcessor=FakeVaeImageProcessor,
+    )
+
+    # 1. Incomplete diffusers (ONLY DiffusionPipeline, missing VaeImageProcessor/DDPMScheduler) -> False!
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "gsplat", fake_gsplat)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+    monkeypatch.setitem(sys.modules, "diffusers", types.SimpleNamespace(DiffusionPipeline=FakeDiffusionPipeline))
+    assert is_cuda_enhancer_installed("difix_ref") is False
+
+    # 2. Missing peft -> False!
+    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers_full)
+    monkeypatch.delitem(sys.modules, "peft", raising=False)
+    monkeypatch.setitem(sys.modules, "peft", types.SimpleNamespace())
+    assert is_cuda_enhancer_installed("difix_ref") is False
+
+    # 3. Missing transformers CLIPTokenizer -> False!
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(CLIPTextModel=object))
+    assert is_cuda_enhancer_installed("difix_ref") is False
+
+    # 4. CUDA unavailable -> False!
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setattr(fake_torch.cuda, "is_available", lambda: False)
+    assert is_cuda_enhancer_installed("difix_ref") is False
+
+    # 5. All components + CUDA available -> True, and DifixRefEnhancer loads & invokes DifixPipeline!
+    monkeypatch.setattr(fake_torch.cuda, "is_available", lambda: True)
+    assert is_cuda_enhancer_installed("difix_ref") is True
+
+    # Confirm both refine.get_difix_pipeline_class and remote_payload._get_difix_pipeline_class return DifixPipeline.
+    assert get_difix_pipeline_class().__name__ == "DifixPipeline"
+    assert remote_payload._get_difix_pipeline_class().__name__ == "DifixPipeline"
+
+    enh = DifixRefEnhancer()
+    enh.load(device="cuda", dtype="bfloat16")
+    assert recorded["from_pretrained_cls"].__name__ == "DifixPipeline"
+    assert recorded["from_pretrained_cls"] is not FakeDiffusionPipeline
+    result = enh.enhance_view(rendered_image=7.0, reference_image=9.0, strength="balanced")
+    assert result == "enhanced:7.00"
+    assert recorded["vae_encode_batch"] == 2
+    assert recorded["unet_latent_batch"] == 2
+    assert recorded["unet_prompt_batch"] == 2
+    assert recorded["sched_timestep"] == 199
+    assert recorded["vae_decode_batch"] == 1
+    assert recorded["decoder_skip_batches"] == [1]
+    assert recorded["postprocess_batch"] == 1
+    enh.unload()
+
+    # Also verify remote_payload DifixPipeline __call__ directly.
+    rp_cls = remote_payload._get_difix_pipeline_class()
+    rp_pipe = rp_cls.from_pretrained("nvidia/difix_ref", revision=DIFIX_REF_HF_REVISION, trust_remote_code=True)
+    rp_out = rp_pipe(prompt="remove degradation", image=3.0, ref_image=5.0, num_inference_steps=1, timesteps=[199], guidance_scale=0.0)
+    assert rp_out.images == ["enhanced:3.00"]
+
+
+def test_oom_backoff_weakref_zero_live_refs_before_retry_and_fallback():
+    import weakref
+
+    class TrackedGPUTensor:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+    for backoff_fn in (run_with_oom_resolution_backoff, remote_payload._run_with_oom_backoff):
+        refs: list[weakref.ReferenceType[TrackedGPUTensor]] = []
+        live_at_retry_start: list[tuple[str, int]] = []
+
+        def _failing_phase(res: int) -> str:
+            # Verify ALL previous failed attempts' objects have 0 live references BEFORE this retry executes!
+            live_count = sum(1 for r in refs if r() is not None)
+            live_at_retry_start.append((f"main@{res}", live_count))
+            gpu_buf = TrackedGPUTensor(f"main@{res}")
+            refs.append(weakref.ref(gpu_buf))
+            raise RuntimeError("CUDA out of memory")
+
+        def _fallback_phase(res: int) -> str:
+            live_count = sum(1 for r in refs if r() is not None)
+            live_at_retry_start.append((f"fallback@{res}", live_count))
+            fb_buf = TrackedGPUTensor(f"fallback@{res}")
+            refs.append(weakref.ref(fb_buf))
+            return f"ok@{res}"
+
+        out, final_res = backoff_fn(
+            _failing_phase,
+            initial_resolution=1600,
+            min_resolution=512,
+            fallback_fn=_fallback_phase,
+        )
+        assert out == "ok@512"
+        assert final_res == 512
+        assert live_at_retry_start == [
+            ("main@1600", 0),
+            ("main@800", 0),
+            ("main@512", 0),
+            ("fallback@512", 0),
+        ]
+        assert sum(1 for r in refs if r() is not None) == 0
+
+        # Even if fallback also OOMs, its locals must have 0 live references once the final RuntimeError is raised.
+        fb_refs: list[weakref.ReferenceType[TrackedGPUTensor]] = []
+
+        def _oom_fallback(res: int) -> str:
+            t = TrackedGPUTensor(f"fb_oom@{res}")
+            fb_refs.append(weakref.ref(t))
+            raise RuntimeError("CUDA out of memory")
+
+        with pytest.raises(RuntimeError, match="smaller-active-region/chunked-camera fallback"):
+            backoff_fn(
+                _failing_phase,
+                initial_resolution=512,
+                min_resolution=512,
+                fallback_fn=_oom_fallback,
+            )
+        assert sum(1 for r in fb_refs if r() is not None) == 0
+
+
+def test_phase_a_render_fallback_uses_chunked_splats_and_lower_res(tmp_path: Path, monkeypatch):
+    import contextlib
+    import sys
+    import types
+    from splat_compute_worker import runners
+
+    # Minimal pure-Python tensor supporting indexing, matmul, comparisons, clamping, and compositing.
+    class MiniTensor:
+        def __init__(self, data: Any) -> None:
+            self.data = data
+
+        @property
+        def dtype(self) -> str:
+            return "float32"
+
+        @property
+        def ndim(self) -> int:
+            d = self.data
+            n = 0
+            while isinstance(d, list):
+                n += 1
+                if not d:
+                    break
+                d = d[0]
+            return n
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            dims: list[int] = []
+            cur = self.data
+            while isinstance(cur, list):
+                dims.append(len(cur))
+                if not cur:
+                    break
+                cur = cur[0]
+            return tuple(dims)
+
+        def numel(self) -> int:
+            prod = 1
+            for s in self.shape:
+                prod *= s
+            return prod
+
+        def to(self, *args: Any, **kwargs: Any) -> "MiniTensor":
+            return self
+
+        def detach(self) -> "MiniTensor":
+            return self
+
+        def cpu(self) -> "MiniTensor":
+            return self
+
+        def numpy(self) -> Any:
+            return self.data
+
+        def float(self) -> "MiniTensor":
+            return self
+
+        @property
+        def T(self) -> "MiniTensor":
+            rows = self.data
+            return MiniTensor([[rows[r][c] for r in range(len(rows))] for c in range(len(rows[0]))])
+
+        def __matmul__(self, other: "MiniTensor") -> "MiniTensor":
+            out = []
+            for row in self.data:
+                out.append([sum(row[k] * other.data[k][j] for k in range(len(row))) for j in range(len(other.data[0]))])
+            return MiniTensor(out)
+
+        def _map(self, other: Any, op: Any) -> "MiniTensor":
+            def rec(a: Any, b: Any) -> Any:
+                if isinstance(a, list):
+                    if isinstance(b, list):
+                        if len(b) == 1 and len(a) > 1:
+                            return [rec(x, b[0]) for x in a]
+                        if len(a) == 1 and len(b) > 1:
+                            return [rec(a[0], y) for y in b]
+                        return [rec(x, y) for x, y in zip(a, b)]
+                    return [rec(x, b) for x in a]
+                return op(a, b)
+
+            b_val = other.data if isinstance(other, MiniTensor) else other
+            return MiniTensor(rec(self.data, b_val))
+
+        def __add__(self, other: Any) -> "MiniTensor":
+            if isinstance(other, MiniTensor) and self.ndim == 2 and other.ndim == 1:
+                return MiniTensor([[r[j] + other.data[j] for j in range(len(r))] for r in self.data])
+            return self._map(other, lambda a, b: a + b)
+
+        def __rsub__(self, other: Any) -> "MiniTensor":
+            return self._map(other, lambda a, b: b - a)
+
+        def __mul__(self, other: Any) -> "MiniTensor":
+            return self._map(other, lambda a, b: a * b)
+
+        def __rmul__(self, other: Any) -> "MiniTensor":
+            return self._map(other, lambda a, b: b * a)
+
+        def __truediv__(self, other: Any) -> "MiniTensor":
+            return self._map(other, lambda a, b: a / b)
+
+        def __gt__(self, other: Any) -> "MiniTensor":
+            return self._map(other, lambda a, b: a > b)
+
+        def __ge__(self, other: Any) -> "MiniTensor":
+            return self._map(other, lambda a, b: a >= b)
+
+        def __le__(self, other: Any) -> "MiniTensor":
+            return self._map(other, lambda a, b: a <= b)
+
+        def __and__(self, other: "MiniTensor") -> "MiniTensor":
+            return self._map(other, lambda a, b: bool(a) and bool(b))
+
+        def clamp(self, min: float | None = None, max: float | None = None) -> "MiniTensor":
+            def c(v: float) -> float:
+                if min is not None and v < min:
+                    v = min
+                if max is not None and v > max:
+                    v = max
+                return v
+
+            return self._map(0.0, lambda a, _: c(a))
+
+        def reshape(self, *shape: int) -> "MiniTensor":
+            if shape == (-1,):
+                flat: list[Any] = []
+                def _f(x: Any) -> None:
+                    if isinstance(x, list):
+                        for item in x:
+                            _f(item)
+                    else:
+                        flat.append(x)
+                _f(self.data)
+                return MiniTensor(flat)
+            return self
+
+        def unsqueeze(self, dim: int) -> "MiniTensor":
+            if dim == -1:
+                return MiniTensor([[[v] for v in row] for row in self.data])
+            return self
+
+        def squeeze(self, dim: int = -1) -> "MiniTensor":
+            if dim == -1 and self.ndim == 3 and self.shape[2] == 1:
+                return MiniTensor([[cell[0] for cell in row] for row in self.data])
+            return self
+
+        def __getitem__(self, idx: Any) -> "MiniTensor":
+            if idx is None:
+                return MiniTensor([self.data])
+            if isinstance(idx, MiniTensor):
+                return MiniTensor([self.data[int(i)] for i in idx.data])
+            if isinstance(idx, tuple):
+                r_idx, c_idx = idx
+                rows = self.data[r_idx] if isinstance(r_idx, slice) else [self.data[r_idx]]
+                if isinstance(c_idx, slice):
+                    out = [r[c_idx] for r in rows]
+                else:
+                    out = [r[c_idx] for r in rows]
+                return MiniTensor(out if isinstance(r_idx, slice) else out[0])
+            return MiniTensor(self.data[idx])
+
+    def _zeros(shape: tuple[int, ...], dtype: Any = None) -> MiniTensor:
+        def build(dims: tuple[int, ...]) -> Any:
+            if len(dims) == 1:
+                return [0.0] * dims[0]
+            return [build(dims[1:]) for _ in range(dims[0])]
+        return MiniTensor(build(shape))
+
+    def _ones(shape: tuple[int, ...], dtype: Any = None) -> MiniTensor:
+        def build(dims: tuple[int, ...]) -> Any:
+            if len(dims) == 1:
+                return [1.0] * dims[0]
+            return [build(dims[1:]) for _ in range(dims[0])]
+        return MiniTensor(build(shape))
+
+    fake_F = types.SimpleNamespace(normalize=lambda t, dim=-1: t)
+    fake_torch = types.SimpleNamespace(
+        float32="float32",
+        uint8="uint8",
+        nn=types.SimpleNamespace(functional=fake_F),
+        tensor=lambda d, **kw: MiniTensor(d),
+        zeros=_zeros,
+        ones=_ones,
+        nonzero=lambda mask, as_tuple=False: MiniTensor([[i] for i, v in enumerate(mask.data) if v]),
+        argsort=lambda t, descending=False: MiniTensor(
+            sorted(range(len(t.data)), key=lambda i: t.data[i], reverse=descending)
+        ),
+        exp=lambda t: t,
+        sigmoid=lambda t: t,
+        cat=lambda ts, dim=1: ts[0],
+        no_grad=lambda: contextlib.nullcontext(),
+        cuda=types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None),
+    )
+
+    rast_calls: list[dict[str, Any]] = []
+
+    def _fake_rasterization(*, means: MiniTensor, width: int, height: int, **kw: Any) -> tuple[MiniTensor, MiniTensor, dict]:
+        zs = [row[2] for row in means.data]
+        rast_calls.append({"n": means.shape[0], "width": width, "height": height, "zs": zs})
+        # Chunk with near depth (mean z < 5.5) outputs premultiplied red 0.4, alpha 0.5;
+        # far chunk outputs premultiplied green 0.8, alpha 0.5.
+        is_near = (sum(zs) / len(zs)) < 5.5
+        rgb_pix = [0.4, 0.0, 0.0] if is_near else [0.0, 0.8, 0.0]
+        ren = MiniTensor([[[list(rgb_pix) for _ in range(width)] for _ in range(height)]])
+        alp = MiniTensor([[[[0.5] for _ in range(width)] for _ in range(height)]])
+        return ren, alp, {}
+
+    class FakeArr:
+        def __init__(self, data: Any) -> None:
+            self.data = data
+
+        def astype(self, _dt: Any) -> "FakeArr":
+            return self
+
+        def __lt__(self, thresh: float) -> "FakeArr":
+            flat = [v < thresh for row in self.data for v in row]
+            return FakeArr(flat)
+
+        def mean(self) -> float:
+            return sum(1.0 for x in self.data if x) / max(1, len(self.data))
+
+    class FakePILImg:
+        def save(self, path: Path) -> None:
+            Path(path).write_bytes(b"fake-png")
+
+    fake_np = types.SimpleNamespace(
+        float32="f32",
+        save=lambda p, arr: Path(p).write_bytes(b"fake-npy"),
+    )
+    fake_pil = types.SimpleNamespace(Image=types.SimpleNamespace(fromarray=lambda arr: FakePILImg()))
+
+    # Wrap MiniTensor.numpy so alpha_np supports `.astype(... ) < 0.5` `.mean()`.
+    orig_numpy = MiniTensor.numpy
+    monkeypatch.setattr(MiniTensor, "numpy", lambda self: FakeArr(orig_numpy(self)))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.nn", fake_torch.nn)
+    monkeypatch.setitem(sys.modules, "torch.nn.functional", fake_F)
+    monkeypatch.setitem(sys.modules, "gsplat", types.SimpleNamespace(rasterization=_fake_rasterization))
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
+    monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+
+    # 10 splats in front of camera at depths z=1..10 (unsorted order).
+    depths = [9.0, 2.0, 7.0, 1.0, 10.0, 4.0, 8.0, 3.0, 6.0, 5.0]
+    cpu_params = {
+        "means": MiniTensor([[0.0, 0.0, z] for z in depths]),
+        "quats": MiniTensor([[1.0, 0.0, 0.0, 0.0] for _ in depths]),
+        "scales": MiniTensor([[0.0, 0.0, 0.0] for _ in depths]),
+        "opacities": MiniTensor([0.5 for _ in depths]),
+        "sh0": MiniTensor([[[0.5, 0.5, 0.5]] for _ in depths]),
+        "shN": MiniTensor([[] for _ in depths]),
+    }
+    cand = {
+        "id": "c0",
+        "worldToCamera": _identity_w2c(),
+        "width": 512,
+        "height": 32,
+        "fx": 500.0,
+        "fy": 500.0,
+        "cx": 256.0,
+        "cy": 16.0,
+    }
+
+    # Test BOTH runners._cuda_phase_a_render_helper and remote_payload._refine_phase_a_render in fallback mode!
+    for label, fn in (
+        ("runners", lambda d: runners._cuda_phase_a_render_helper(cpu_params, [cand], 0, d, 512, threading.Event(), chunked_camera=True, device="cpu")),
+        ("remote", lambda d: remote_payload._refine_phase_a_render(cpu_params, [cand], 0, d, 512, chunked_camera=True, device="cpu")),
+    ):
+        rast_calls.clear()
+        out_dir = tmp_path / f"phase_a_{label}"
+        out_dir.mkdir()
+        items, voids = fn(out_dir)
+        assert len(items) == 1
+        # Must split 10 splats into 2 depth-ordered chunks of 5 (NEVER uploading all 10 at once!)
+        assert len(rast_calls) == 2
+        assert all(c["n"] == 5 for c in rast_calls)
+        assert rast_calls[0]["zs"] == [1.0, 2.0, 3.0, 4.0, 5.0]
+        assert rast_calls[1]["zs"] == [6.0, 7.0, 8.0, 9.0, 10.0]
+        # Must reduce render resolution from 512px -> 256px on fallback!
+        assert all(c["width"] == 256 and c["height"] == 16 for c in rast_calls)
+        # Accumulated alpha = 0.5 + (1 - 0.5) * 0.5 = 0.75 (>= 0.5), so void fraction = 0.0!
+        assert voids == [0.0]
+
+    # Direct front-to-back compositing math check: near red=0.4 (a=0.5) + far green=0.8 (a=0.5) -> [0.4, 0.4, 0.0], alpha=0.75.
+    rgb_c, alp_c = runners._rasterize_camera_chunked_splats(
+        cpu_params, _identity_w2c(), fx=500.0, fy=500.0, cx=2.0, cy=2.0, rw=4, rh=4, sh_degree=0, device="cpu"
+    )
+    assert math.isclose(rgb_c.data[0][0][0], 0.4, abs_tol=1e-6)
+    assert math.isclose(rgb_c.data[0][0][1], 0.4, abs_tol=1e-6)
+    assert math.isclose(alp_c.data[0][0][0], 0.75, abs_tol=1e-6)
+
+
+def test_unbiased_target_pin_supervision_500_steps_70_percent():
+    # Verify BOTH refine.select_distill_view_step and remote_payload._select_distill_view_step
+    # over 500 steps at anchorRealViewWeight=0.7 with 5 target pins: every pin hit EXACTLY 30 times!
+    for label, sel_fn in (
+        (
+            "refine",
+            lambda g, r, e: select_distill_view_step(
+                g, r, e, num_real_views=20, num_enhanced_views=5, anchor_real_view_weight=0.7
+            ),
+        ),
+        (
+            "remote_payload",
+            lambda g, r, e: remote_payload._select_distill_view_step(
+                g, r, e, num_real_views=20, num_enhanced_views=5, anchor_weight=0.7
+            ),
+        ),
+    ):
+        real_idx = 0
+        enh_idx = 0
+        enh_hits = {i: 0 for i in range(5)}
+        real_hits = {i: 0 for i in range(20)}
+
+        for step in range(500):
+            use_real, view_idx, real_idx, enh_idx = sel_fn(step, real_idx, enh_idx)
+            if use_real:
+                real_hits[view_idx] += 1
+            else:
+                enh_hits[view_idx] += 1
+
+        assert real_idx == 350, f"{label}: expected 350 real steps, got {real_idx}"
+        assert enh_idx == 150, f"{label}: expected 150 enhanced steps, got {enh_idx}"
+        assert enh_hits == {0: 30, 1: 30, 2: 30, 3: 30, 4: 30}, f"{label}: biased target hits {enh_hits}"
+        # Real views also get near-uniform coverage (350 / 20 -> 17 or 18 each).
+        assert min(real_hits.values()) == 17 and max(real_hits.values()) == 18
+
+        # Multi-round continuity (3 rounds: 166 + 166 + 168 = 500 steps) preserves exact 30 hits per pin!
+        g_cursor = 0
+        r_cursor = 0
+        e_cursor = 0
+        multi_enh_hits = {i: 0 for i in range(5)}
+        for r_steps in (166, 166, 168):
+            r_local = r_cursor
+            e_local = e_cursor
+            for lstep in range(r_steps):
+                use_real, view_idx, r_local, e_local = sel_fn(g_cursor + lstep, r_local, e_local)
+                if not use_real:
+                    multi_enh_hits[view_idx] += 1
+            g_cursor += r_steps
+            r_cursor = r_local
+            e_cursor = e_local
+        assert multi_enh_hits == {0: 30, 1: 30, 2: 30, 3: 30, 4: 30}
+
+
+def test_matched_baseline_and_post_refine_holdout_eval_after_oom_backoff():
+    for label, reconcile_fn in (
+        ("refine", reconcile_matched_holdout_eval),
+        ("remote_payload", remote_payload._reconcile_matched_holdout_eval),
+    ):
+        # 1. Matching configs -> baseline is NOT re-evaluated.
+        reeval_calls: list[tuple[int, bool]] = []
+        b1, r1, cfg1 = reconcile_fn(
+            baseline_psnr=25.0,
+            baseline_config=(1600, False),
+            eval_post=lambda res, ch: (27.5, (1600, False)),
+            eval_baseline_at=lambda res, ch: (reeval_calls.append((res, ch)) or 25.0, (res, ch)),
+        )
+        assert (b1, r1, cfg1) == (25.0, 27.5, (1600, False))
+        assert reeval_calls == []
+
+        # 2. Post-refine OOM backs off from (1600, False) to (512, True) -> baseline MUST be re-evaluated at (512, True)!
+        reeval_notice: list[tuple[tuple[int, bool], tuple[int, bool]]] = []
+        b2, r2, cfg2 = reconcile_fn(
+            baseline_psnr=25.0,  # measured at 1600px, 8 views
+            baseline_config=(1600, False),
+            eval_post=lambda res, ch: (31.0, (512, True)),  # OOM backed off to 512px chunked 4 views
+            eval_baseline_at=lambda res, ch: (reeval_calls.append((res, ch)) or 29.5, (res, ch)),
+            on_reeval_baseline=lambda old_c, new_c: reeval_notice.append((old_c, new_c)),
+        )
+        assert reeval_calls == [(512, True)], f"{label}: expected baseline re-eval at (512, True)"
+        assert reeval_notice == [((1600, False), (512, True))]
+        assert (b2, r2, cfg2) == (29.5, 31.0, (512, True))
+        assert round(r2 - b2, 2) == 1.5  # apples-to-apples delta, NOT spurious +6.0 dB!
+
+        # 3. If baseline re-eval itself OOMs from (800, False) -> (512, True), post-refine re-evaluates at (512, True) too!
+        post_calls: list[tuple[int, bool]] = []
+
+        def _post_eval(res: int, ch: bool) -> tuple[float, tuple[int, bool]]:
+            post_calls.append((res, ch))
+            if not ch:
+                return (28.0, (800, False))
+            return (30.2, (512, True))
+
+        b3, r3, cfg3 = reconcile_fn(
+            baseline_psnr=25.0,
+            baseline_config=(1600, False),
+            eval_post=_post_eval,
+            eval_baseline_at=lambda res, ch: (29.0, (512, True)),
+        )
+        assert post_calls == [(1600, False), (512, True)]
+        assert (b3, r3, cfg3) == (29.0, 30.2, (512, True))
+
+
+def test_structured_secret_redaction_and_remote_traceback_hygiene(tmp_path: Path, monkeypatch, capsys):
+    raw_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMTIzNCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    payload = {
+        "token": "tok_plain_123",
+        "authorization": "Bearer bearer_secret_456",
+        "api_key": "sk-apikey-789",
+        "apiKey": "sk-camel-000",
+        "proxy_token": "prox_abc",
+        "proxyToken": "prox_camel",
+        "secret": "my_super_secret",
+        "jwt": raw_jwt,
+        "password": "hunter2_password",
+        "nested": {
+            "headers": {"Authorization": f"Bearer {raw_jwt}", "X-API-Key": "xkey_999"},
+            "items": [f"raw jwt inside list: {raw_jwt}", "safe status text"],
+        },
+        "safeCount": 42,
+    }
+
+    for fn_str, fn_obj in (
+        (redact_secrets, redact_secrets_in_obj),
+        (remote_payload.redact_secrets, remote_payload._redact_obj),
+    ):
+        cleaned = fn_obj(payload)
+        dumped = json.dumps(cleaned)
+        for leak in (
+            "tok_plain_123",
+            "bearer_secret_456",
+            "sk-apikey-789",
+            "sk-camel-000",
+            "prox_abc",
+            "prox_camel",
+            "my_super_secret",
+            raw_jwt,
+            "hunter2_password",
+            "xkey_999",
+        ):
+            assert leak not in dumped, f"leaked secret {leak!r} in {dumped}"
+        assert cleaned["safeCount"] == 42
+        assert "safe status text" in dumped
+
+        # Traceback formatting with dict repr, Bearer, api_key, and raw JWT must be cleanly & idempotently redacted.
+        tb_sample = (
+            "Traceback (most recent call last):\n"
+            f"  RuntimeError: headers={{'Authorization': 'Bearer b_tok_1', 'api_key': 'k_2', 'password': 'p_3'}} "
+            f"url=https://colab/?colab-runtime-proxy-token=pt_4 jwt={raw_jwt}\n"
+        )
+        redacted_tb = fn_str(tb_sample)
+        for leak in ("b_tok_1", "k_2", "p_3", "pt_4", raw_jwt):
+            assert leak not in redacted_tb
+        assert "[REDACTED]]" not in redacted_tb
+        assert fn_str(redacted_tb) == redacted_tb  # idempotent
+
+    # remote_payload.main() must NEVER bare-raise raw secrets into stdout/stderr; emits failed event + redacted stderr + exit(1).
+    in_dir = tmp_path / "rp_tb_in"
+    out_dir = tmp_path / "rp_tb_out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    monkeypatch.setattr(remote_payload, "INPUT_DIR", in_dir)
+    monkeypatch.setattr(remote_payload, "OUT_DIR", out_dir)
+    monkeypatch.setattr(remote_payload, "EVENTS_PATH", out_dir / "events.jsonl")
+    monkeypatch.setattr(remote_payload, "DONE_PATH", out_dir / "DONE")
+
+    def _boom_with_secrets(_sub: dict[str, Any]) -> None:
+        raise RuntimeError(f"Auth failed Authorization: Bearer secret_b99 api_key=sk_99 {raw_jwt}")
+
+    monkeypatch.setattr(remote_payload, "run_train", _boom_with_secrets)
+    (in_dir / "submission.json").write_text(json.dumps({"stage": "train"}), encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exit_info:
+        remote_payload.main()
+    assert exit_info.value.code == 1
+    assert (out_dir / "DONE").exists()
+    captured = capsys.readouterr()
+    events_raw = (out_dir / "events.jsonl").read_text(encoding="utf-8")
+    for text in (captured.out, captured.err, events_raw):
+        for leak in ("secret_b99", "sk_99", raw_jwt):
+            assert leak not in text
+    assert "[REDACTED]" in captured.err
+    assert "[REDACTED]" in events_raw
+
+    # colab_bridge._write_start_trigger opens stdout.log with 0o600 permissions.
+    store_cb = JobStore(tmp_path / "cb_trigger")
+    runner_cb = ColabBridgeRunner(store_cb)
+    rec_cb, _ = store_cb.create_or_get_job(
+        {"jobId": "cb-trig-1", "stage": "train", "attemptId": "a1", "sourceCaptureId": "c1", "files": []}
+    )
+    trig_src = runner_cb._write_start_trigger(rec_cb.job_id).read_text(encoding="utf-8")
+    assert "0o600" in trig_src
+
+
+def test_legacy_duplicate_manifest_idempotency_vs_strict_new_and_refine(tmp_path: Path):
+    from splat_compute_worker.store import JobConflictError
+
+    data_dir = tmp_path / "legacy-dup-data"
+    dup_file = {
+        "role": "capture",
+        "relativePath": "frame_001.jpg",
+        "byteCount": 4,
+        "sha256": sha256_bytes(b"1234"),
+    }
+
+    # 1. Brand-new legacy train/reconstruct jobs MUST reject duplicate manifests.
+    store = JobStore(data_dir)
+    for stage in ("reconstruct", "train"):
+        with pytest.raises(ValueError, match="Duplicate file manifest"):
+            store.create_or_get_job(
+                {
+                    "jobId": f"new-dup-{stage}",
+                    "stage": stage,
+                    "attemptId": "att-1",
+                    "sourceCaptureId": "cap-1",
+                    "files": [dup_file, dict(dup_file)],
+                }
+            )
+
+    # 2. Historical persisted legacy train & reconstruct jobs with duplicate manifests succeed idempotently on retry!
+    for stage in ("reconstruct", "train"):
+        jid = f"hist-dup-{stage}"
+        hist_sub = validate_job_submission(
+            {
+                "jobId": jid,
+                "stage": stage,
+                "attemptId": "att-hist",
+                "sourceCaptureId": "cap-hist",
+                "files": [dup_file, dict(dup_file)],
+            },
+            allow_duplicate_manifests=True,
+        )
+        jdir = data_dir / "jobs" / jid
+        jdir.mkdir(parents=True, exist_ok=True)
+        (jdir / "job.json").write_text(
+            json.dumps({"jobId": jid, "submission": hist_sub, "state": "uploading"}),
+            encoding="utf-8",
+        )
+
+    reloaded = JobStore(data_dir)
+    for stage in ("reconstruct", "train"):
+        jid = f"hist-dup-{stage}"
+        rec, created = reloaded.create_or_get_job(
+            {
+                "jobId": jid,
+                "stage": stage,
+                "attemptId": "att-hist",
+                "sourceCaptureId": "cap-hist",
+                "files": [dup_file, dict(dup_file)],
+            }
+        )
+        assert created is False
+        assert rec.job_id == jid
+
+        # Conflicting retry payload for the same historical jobId still raises JobConflictError (409).
+        with pytest.raises(JobConflictError):
+            reloaded.create_or_get_job(
+                {
+                    "jobId": jid,
+                    "stage": stage,
+                    "attemptId": "att-different",
+                    "sourceCaptureId": "cap-hist",
+                    "files": [dup_file, dict(dup_file)],
+                }
+            )
+
+    # 3. stage='refine' ALWAYS rejects duplicate manifests (even if allow_duplicate_manifests=True is passed).
+    ply = _make_valid_ply_bytes(4)
+    splat_f = {"role": "splat", "relativePath": "p.ply", "byteCount": len(ply), "sha256": sha256_bytes(ply)}
+    with pytest.raises(ValueError, match="Duplicate file manifest"):
+        validate_job_submission(
+            {
+                "stage": "refine",
+                "attemptId": "a1",
+                "sourceCaptureId": "c1",
+                "refineConfig": {"mode": "repair_artifacts", "model": "mock"},
+                "files": [splat_f, dup_file, dict(dup_file)],
+            },
+            allow_duplicate_manifests=True,
+        )
+
 
