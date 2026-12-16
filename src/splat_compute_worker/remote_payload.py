@@ -232,25 +232,26 @@ def query_gpu() -> dict[str, Any]:
 def ensure_packages(pkgs: list[str]) -> None:
     # Distribution name -> importable module name for the packages we install on Colab.
     import_names = {"pycolmap-cuda12": "pycolmap", "pillow": "PIL", "pytorch-msssim": "pytorch_msssim"}
-    missing = []
+    missing: list[str] = []
+    missing_mods: list[str] = []
     for pkg in pkgs:
         base = re.split(r"[=<>!~]", pkg, maxsplit=1)[0].strip()
         mod = import_names.get(base.lower(), base.replace("-", "_"))
-        has_constraint = base != pkg.strip()
-        if has_constraint and base.lower() == "diffusers":
-            try:
-                importlib.import_module("diffusers.models.unet_2d_condition")
-                importlib.import_module("diffusers.models.unet_2d_blocks")
-            except ImportError:
-                missing.append(pkg)
-                continue
         try:
             __import__(mod)
         except ImportError:
             missing.append(pkg)
+            missing_mods.append(mod)
     if missing:
         emit({"kind": "loading", "phase": "loading", "detail": f"Installing {', '.join(missing)}"})
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
+        # Purge any previously loaded/half-loaded modules for newly installed packages so
+        # stale sys.modules entries never collide with newly installed on-disk submodules.
+        for mod in missing_mods:
+            prefix = f"{mod}."
+            for loaded_name in [k for k in list(sys.modules) if k == mod or k.startswith(prefix)]:
+                sys.modules.pop(loaded_name, None)
+        importlib.invalidate_caches()
         emit({"kind": "loading", "phase": "loading", "detail": "Packages installed; gsplat CUDA kernels compile on first use"})
 
 
@@ -1383,13 +1384,55 @@ def _get_difix_pipeline_class() -> type[Any]:
         raise ImportError("transformers.CLIPTextModel and CLIPTokenizer are required for DifixPipeline")
     if not hasattr(peft, "LoraConfig"):
         raise ImportError("peft.LoraConfig is required by nvidia/difix_ref custom VAE")
-    for legacy_mod in ("diffusers.models.unet_2d_condition", "diffusers.models.unet_2d_blocks"):
+    import einops
+    if not hasattr(einops, "rearrange"):
+        raise ImportError("einops.rearrange is required by nvidia/difix_ref custom UNet")
+
+    # Bridge diffusers 0.29..0.43+ layout/mixin renames for nvidia/difix_ref custom UNet & VAE (authored on 0.25.1).
+    try:
+        importlib.import_module("diffusers.models.unet_2d_blocks")
+    except ImportError as exc:
         try:
-            importlib.import_module(legacy_mod)
-        except ImportError as exc:
+            sys.modules["diffusers.models.unet_2d_blocks"] = importlib.import_module(
+                "diffusers.models.unets.unet_2d_blocks"
+            )
+        except ImportError:
             raise ImportError(
-                f"{legacy_mod} is required by nvidia/difix_ref custom UNet (pin diffusers==0.31.0)"
+                "diffusers.models.unet_2d_blocks (or diffusers.models.unets.unet_2d_blocks) is required by nvidia/difix_ref custom UNet"
             ) from exc
+
+    try:
+        importlib.import_module("diffusers.models.unet_2d_condition")
+    except ImportError:
+        try:
+            sys.modules["diffusers.models.unet_2d_condition"] = importlib.import_module(
+                "diffusers.models.unets.unet_2d_condition"
+            )
+        except ImportError:
+            pass
+
+    try:
+        loaders_mod = importlib.import_module("diffusers.loaders")
+        if not hasattr(loaders_mod, "FromOriginalVAEMixin"):
+            mixin_bases = tuple(
+                c
+                for c in (
+                    getattr(loaders_mod, "FromOriginalModelMixin", None),
+                    getattr(loaders_mod, "PeftAdapterMixin", None),
+                )
+                if isinstance(c, type)
+            ) or (object,)
+            setattr(loaders_mod, "FromOriginalVAEMixin", type("FromOriginalVAEMixin", mixin_bases, {}))
+    except ImportError:
+        pass
+
+    try:
+        emb_mod = importlib.import_module("diffusers.models.embeddings")
+        if not hasattr(emb_mod, "PositionNet"):
+            fallback_pos = getattr(emb_mod, "GLIGENTextBoundingboxProjection", None) or type("PositionNet", (), {})
+            setattr(emb_mod, "PositionNet", fallback_pos)
+    except ImportError:
+        pass
 
     pipeline_output_cls: Any = None
     try:
@@ -1899,6 +1942,9 @@ def _refine_phase_b_enhance(
     import torch
     from PIL import Image
 
+    if not os.environ.get("HF_TOKEN"):
+        os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+
     pipeline_cls = _get_difix_pipeline_class()
     hf_revision = (os.environ.get("SPLAT_DIFIX_REF_REVISION") or DIFIX_REF_HF_REVISION).strip() or DIFIX_REF_HF_REVISION
     pipe = pipeline_cls.from_pretrained(
@@ -2172,10 +2218,11 @@ def run_refine(submission: dict[str, Any]) -> None:
         "gsplat",
         "pytorch-msssim",
         "pillow",
-        "diffusers==0.31.0",
+        "diffusers",
         "transformers",
         "accelerate",
         "peft",
+        "einops",
     ]
     ensure_packages(pkgs)
 
