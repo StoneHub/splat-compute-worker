@@ -10,18 +10,22 @@ from __future__ import annotations
 
 import array
 import gc
+import hashlib
 import importlib
 import json
 import math
 import os
+import platform
 import re
 import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import traceback
 import types
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -33,6 +37,27 @@ DONE_PATH = OUT_DIR / "DONE"
 SH_C0 = 0.28209479177387814
 DIFIX_REF_HF_REVISION = "d4830559772a5795c9d136302c5b197d6418d3fb"
 COLAB_SUPPORTED_REFINE_MODELS = frozenset({"difix_ref"})
+
+# Prebuilt AOT CUDA wheels of gsplat hosted on GitHub Releases to eliminate 3.5-13.8 min JIT compile on Colab.
+# Matched strictly on (pythonTag, torchMajorMinor, cudaVersion, machine) with SHA-256 verification and
+# automatic fallback to stock PyPI `pip install gsplat` whenever Colab upgrades Python/PyTorch/CUDA.
+PREBUILT_GSPLAT_WHEELS: tuple[dict[str, str], ...] = (
+    {
+        "gsplatVersion": "1.5.3",
+        "pythonTag": "cp313",
+        "torchMajorMinor": "2.14",
+        "cudaVersion": "13.0",
+        "machine": "x86_64",
+        "filename": "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl",
+        "url": (
+            "https://github.com/StoneHub/splat-compute-worker/releases/download/"
+            "wheels-gsplat-1.5.3-cu130-torch2.14-cp313/"
+            "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl"
+        ),
+        "sha256": "fe081cee5df8e4587fd83a7b7b41c2696d43aa28aa88ad2e471b293ad549b76f",
+        "arches": "7.5;8.0;8.9+PTX",
+    },
+)
 
 MAX_PLY_HEADER_BYTES = 64 * 1024
 MAX_PLY_VERTICES = 50_000_000
@@ -229,6 +254,129 @@ def query_gpu() -> dict[str, Any]:
         return {}
 
 
+def _parse_major_minor(version_str: str | None) -> str:
+    if not version_str:
+        return ""
+    m = re.match(r"^\s*(\d+)\.(\d+)", str(version_str))
+    return f"{m.group(1)}.{m.group(2)}" if m else ""
+
+
+def _resolve_prebuilt_gsplat_wheel(
+    *,
+    python_tag: str | None = None,
+    torch_version: str | None = None,
+    cuda_version: str | None = None,
+    machine: str | None = None,
+    system_name: str | None = None,
+) -> dict[str, str] | None:
+    """Match the current Linux/Python/PyTorch/CUDA ABI to a verified prebuilt AOT gsplat wheel."""
+    if (os.environ.get("SPLAT_DISABLE_PREBUILT_GSPLAT") or "").strip().lower() in ("1", "true", "yes"):
+        return None
+
+    override_url = (os.environ.get("SPLAT_GSPLAT_WHEEL_URL") or "").strip()
+    if override_url:
+        if not override_url.startswith("https://"):
+            return None
+        override_name = Path(override_url.split("?", 1)[0]).name
+        if not override_name.endswith(".whl"):
+            return None
+        return {
+            "gsplatVersion": "custom",
+            "filename": override_name,
+            "url": override_url,
+            "sha256": (os.environ.get("SPLAT_GSPLAT_WHEEL_SHA256") or "").strip().lower(),
+        }
+
+    sys_nm = (system_name if system_name is not None else platform.system()).lower()
+    if sys_nm != "linux":
+        return None
+    mach = (machine if machine is not None else platform.machine()).lower()
+    py_tag = python_tag if python_tag is not None else f"cp{sys.version_info.major}{sys.version_info.minor}"
+
+    if torch_version is None or cuda_version is None:
+        try:
+            import torch
+
+            if torch_version is None:
+                torch_version = getattr(torch, "__version__", "")
+            if cuda_version is None:
+                cuda_version = getattr(getattr(torch, "version", None), "cuda", "") or ""
+        except ImportError:
+            return None
+
+    torch_mm = _parse_major_minor(torch_version)
+    cuda_mm = _parse_major_minor(cuda_version)
+    for entry in PREBUILT_GSPLAT_WHEELS:
+        if (
+            entry["pythonTag"] == py_tag
+            and entry["torchMajorMinor"] == torch_mm
+            and entry["cudaVersion"] == cuda_mm
+            and entry["machine"].lower() == mach
+        ):
+            return dict(entry)
+    return None
+
+
+def _purge_modules(mod_names: Sequence[str]) -> None:
+    for mod in mod_names:
+        prefix = f"{mod}."
+        for loaded_name in [k for k in list(sys.modules) if k == mod or k.startswith(prefix)]:
+            sys.modules.pop(loaded_name, None)
+    importlib.invalidate_caches()
+
+
+def _try_install_prebuilt_gsplat(spec: dict[str, str]) -> bool:
+    """Download, SHA-256 verify, and install a prebuilt AOT CUDA gsplat wheel; return False to fall back to JIT."""
+    url = spec["url"]
+    expected_sha = (spec.get("sha256") or "").strip().lower()
+    filename = spec.get("filename") or Path(url.split("?", 1)[0]).name
+    if not filename.endswith(".whl"):
+        return False
+
+    emit(
+        {
+            "kind": "loading",
+            "phase": "loading",
+            "detail": f"Installing prebuilt AOT CUDA gsplat wheel ({filename})",
+        }
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="gsplat-wheel-") as tmp:
+            whl_path = Path(tmp) / filename
+            digest = hashlib.sha256()
+            req = urllib.request.Request(url, headers={"User-Agent": "splat-compute-worker/1"})
+            with urllib.request.urlopen(req, timeout=120) as resp, whl_path.open("wb") as fh:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    digest.update(chunk)
+            actual_sha = digest.hexdigest().lower()
+            if expected_sha and actual_sha != expected_sha:
+                raise ValueError(
+                    f"Prebuilt gsplat wheel SHA-256 mismatch (got {actual_sha[:12]}, expected {expected_sha[:12]})"
+                )
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", str(whl_path)])
+        _purge_modules(["gsplat"])
+        from gsplat.cuda._backend import _C
+
+        if _C is None:
+            raise ImportError("Prebuilt gsplat wheel loaded without compiled CUDA extension (_C is None)")
+        return True
+    except Exception as exc:
+        emit(
+            {
+                "kind": "warning",
+                "phase": "loading",
+                "detail": redact_secrets(
+                    f"Prebuilt gsplat wheel unavailable ({exc}); falling back to standard PyPI gsplat (JIT compile)"
+                ),
+            }
+        )
+        return False
+
+
 def ensure_packages(pkgs: list[str]) -> None:
     # Distribution name -> importable module name for the packages we install on Colab.
     import_names = {"pycolmap-cuda12": "pycolmap", "pillow": "PIL", "pytorch-msssim": "pytorch_msssim"}
@@ -242,16 +390,37 @@ def ensure_packages(pkgs: list[str]) -> None:
         except ImportError:
             missing.append(pkg)
             missing_mods.append(mod)
+    if not missing:
+        return
+
+    used_prebuilt_gsplat = False
+    gsplat_idx = next(
+        (i for i, p in enumerate(missing) if re.split(r"[=<>!~]", p, maxsplit=1)[0].strip().lower() == "gsplat"),
+        None,
+    )
+    if gsplat_idx is not None:
+        wheel_spec = _resolve_prebuilt_gsplat_wheel()
+        if wheel_spec is not None and _try_install_prebuilt_gsplat(wheel_spec):
+            used_prebuilt_gsplat = True
+            missing.pop(gsplat_idx)
+            missing_mods.pop(gsplat_idx)
+
     if missing:
         emit({"kind": "loading", "phase": "loading", "detail": f"Installing {', '.join(missing)}"})
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
         # Purge any previously loaded/half-loaded modules for newly installed packages so
         # stale sys.modules entries never collide with newly installed on-disk submodules.
-        for mod in missing_mods:
-            prefix = f"{mod}."
-            for loaded_name in [k for k in list(sys.modules) if k == mod or k.startswith(prefix)]:
-                sys.modules.pop(loaded_name, None)
-        importlib.invalidate_caches()
+        _purge_modules(missing_mods)
+
+    if used_prebuilt_gsplat:
+        emit(
+            {
+                "kind": "loading",
+                "phase": "loading",
+                "detail": "Packages installed (prebuilt AOT CUDA gsplat wheel ready; zero JIT compile)",
+            }
+        )
+    else:
         emit({"kind": "loading", "phase": "loading", "detail": "Packages installed; gsplat CUDA kernels compile on first use"})
 
 

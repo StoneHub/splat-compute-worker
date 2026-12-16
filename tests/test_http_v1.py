@@ -573,3 +573,102 @@ def test_rotating_jsonl_logger_rotates_and_short_read_rejected(live_server, tmp_
         sock.shutdown(socket.SHUT_WR)
         resp = b"".join(iter(lambda: sock.recv(4096), b""))
     assert b"400" in resp.splitlines()[0] and b"incompleteBody" in resp
+
+
+def test_prebuilt_gsplat_wheel_resolution_and_sha_verified_fallback(tmp_path: Path, monkeypatch):
+    import io
+    import sys
+    import types
+
+    from splat_compute_worker import remote_payload
+
+    # 1. Exact ABI match for Colab cp313 + torch 2.14.x + CUDA 13.0 on Linux x86_64.
+    spec = remote_payload._resolve_prebuilt_gsplat_wheel(
+        python_tag="cp313",
+        torch_version="2.14.1+cu130",
+        cuda_version="13.0",
+        machine="x86_64",
+        system_name="Linux",
+    )
+    assert spec is not None
+    assert spec["filename"] == "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl"
+    assert spec["url"].startswith("https://github.com/StoneHub/splat-compute-worker/releases/download/")
+    assert len(spec["sha256"]) == 64
+
+    # 2. Mismatched PyTorch/Python/OS or explicit opt-out returns None (safe JIT fallback).
+    assert remote_payload._resolve_prebuilt_gsplat_wheel(
+        python_tag="cp313", torch_version="2.15.0+cu130", cuda_version="13.0", machine="x86_64", system_name="Linux"
+    ) is None
+    assert remote_payload._resolve_prebuilt_gsplat_wheel(
+        python_tag="cp312", torch_version="2.14.1+cu130", cuda_version="13.0", machine="x86_64", system_name="Linux"
+    ) is None
+    assert remote_payload._resolve_prebuilt_gsplat_wheel(
+        python_tag="cp313", torch_version="2.14.1+cu130", cuda_version="13.0", machine="x86_64", system_name="Darwin"
+    ) is None
+
+    monkeypatch.setenv("SPLAT_DISABLE_PREBUILT_GSPLAT", "1")
+    assert remote_payload._resolve_prebuilt_gsplat_wheel(
+        python_tag="cp313", torch_version="2.14.1+cu130", cuda_version="13.0", machine="x86_64", system_name="Linux"
+    ) is None
+    monkeypatch.delenv("SPLAT_DISABLE_PREBUILT_GSPLAT")
+
+    # 3. Happy path: verified wheel installs via pip without reinstalling gsplat from PyPI.
+    wheel_bytes = b"fake-aot-gsplat-wheel-binary"
+    wheel_sha = sha256_bytes(wheel_bytes)
+    monkeypatch.setattr(remote_payload, "OUT_DIR", tmp_path / "job_out_ok")
+    monkeypatch.setattr(remote_payload, "EVENTS_PATH", tmp_path / "events_ok.jsonl")
+    monkeypatch.setattr(
+        remote_payload,
+        "_resolve_prebuilt_gsplat_wheel",
+        lambda: {"filename": "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl", "url": "https://example.test/g.whl", "sha256": wheel_sha},
+    )
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    monkeypatch.setattr(remote_payload.urllib.request, "urlopen", lambda req, timeout=120: _FakeResp(wheel_bytes))
+    fake_site = tmp_path / "fake_site"
+    pip_calls: list[list[str]] = []
+
+    def _fake_pip(cmd: list[str]) -> None:
+        pip_calls.append(list(cmd))
+        if any(str(arg).endswith(".whl") for arg in cmd):
+            # Materialize a real fake gsplat package on disk so _purge_modules + real import succeeds.
+            pkg_dir = fake_site / "gsplat" / "cuda"
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            (fake_site / "gsplat" / "__init__.py").write_text("", encoding="utf-8")
+            (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+            (pkg_dir / "_backend.py").write_text("_C = object()\n", encoding="utf-8")
+            monkeypatch.syspath_prepend(str(fake_site))
+
+    monkeypatch.setattr(remote_payload.subprocess, "check_call", _fake_pip)
+    monkeypatch.setitem(sys.modules, "gsplat", None)
+    monkeypatch.setitem(sys.modules, "pytorch_msssim", None)
+
+    remote_payload.ensure_packages(["gsplat", "pytorch-msssim"])
+    assert len(pip_calls) == 2
+    assert pip_calls[0][-1].endswith("gsplat-1.5.3-cp313-cp313-linux_x86_64.whl")
+    assert pip_calls[1][-1] == "pytorch-msssim"
+    assert "gsplat" not in pip_calls[1]
+    ok_events = remote_payload.EVENTS_PATH.read_text(encoding="utf-8")
+    assert "prebuilt AOT CUDA gsplat wheel ready" in ok_events
+
+    # 4. SHA-256 mismatch warns and falls back cleanly to standard PyPI gsplat.
+    monkeypatch.setattr(remote_payload, "OUT_DIR", tmp_path / "job_out_fb")
+    monkeypatch.setattr(remote_payload, "EVENTS_PATH", tmp_path / "events_fb.jsonl")
+    monkeypatch.setattr(remote_payload.urllib.request, "urlopen", lambda req, timeout=120: _FakeResp(b"corrupted-bytes"))
+    fb_calls: list[list[str]] = []
+    monkeypatch.setattr(remote_payload.subprocess, "check_call", lambda cmd: fb_calls.append(list(cmd)))
+    monkeypatch.setitem(sys.modules, "gsplat", None)
+    monkeypatch.setitem(sys.modules, "pytorch_msssim", None)
+
+    remote_payload.ensure_packages(["gsplat", "pytorch-msssim"])
+    assert len(fb_calls) == 1
+    assert "gsplat" in fb_calls[0] and "pytorch-msssim" in fb_calls[0]
+    fb_events = remote_payload.EVENTS_PATH.read_text(encoding="utf-8")
+    assert "SHA-256 mismatch" in fb_events and "falling back" in fb_events
+
