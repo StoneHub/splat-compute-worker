@@ -957,7 +957,7 @@ def test_colab_remote_launcher_bundles_shared_modules_self_contained(tmp_path: P
         "spec.loader.exec_module(mod); "
         f"target = __import__('pathlib').Path({str(target_root)!r}); "
         "pkg_dir = mod._extract_bundle(target); "
-        "expected = ('__init__.py', 'preview.py', 'protocol.py', 'refine.py', 'colmap_utils.py', 'cuda_refine.py', 'remote_payload.py'); "
+        "expected = ('__init__.py', 'preview.py', 'protocol.py', 'refine.py', 'colmap_utils.py', 'cuda_refine.py', 'cuda_train.py', 'remote_payload.py'); "
         "missing = [n for n in expected if not (pkg_dir / n).is_file()]; "
         "assert not missing, f'missing: {missing}'; "
         "sys.path[:] = [str(target)] + [p for p in sys.path if 'splat-compute-worker' not in p]; "

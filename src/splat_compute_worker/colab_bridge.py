@@ -967,6 +967,7 @@ print("UNPACK_OK")
             "refine.py",
             "colmap_utils.py",
             "cuda_refine.py",
+            "cuda_train.py",
             "remote_payload.py",
         )
         sources = {name: (pkg_dir / name).read_text(encoding="utf-8") for name in bundle_files}
