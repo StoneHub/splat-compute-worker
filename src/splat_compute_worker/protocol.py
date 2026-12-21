@@ -29,6 +29,9 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 VALID_STAGES = frozenset({"reconstruct", "train", "refine"})
 VALID_ROLES = frozenset({"capture", "reconstruction", "splat"})
+VALID_CAMERA_GROUPINGS = frozenset({"single", "auto", "per_folder"})
+VALID_MATCHERS = frozenset({"exhaustive", "sequential", "pairs"})
+_CAMERA_MODEL_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 VALID_STATES = frozenset(
     {"uploading", "queued", "running", "succeeded", "failed", "cancelled", "interrupted"}
 )
@@ -574,6 +577,29 @@ def validate_refine_config(
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
+def normalize_camera_model_name(raw: Any, field_name: str = "cameraModel") -> str:
+    """Normalize a COLMAP camera model name (e.g. 'simple-radial' -> 'SIMPLE_RADIAL')."""
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a non-empty string")
+    normalized = raw.strip().upper().replace("-", "_")
+    if not normalized or not _CAMERA_MODEL_NAME_RE.match(normalized):
+        raise ValueError(
+            f"Invalid camera model name for {field_name}: {raw!r}"
+        )
+    return normalized
+
+
+def validate_camera_group_name(raw: Any) -> str:
+    """Validate a single top-level folder camera group name (no separators or traversal)."""
+    if not isinstance(raw, str):
+        raise ValueError("cameraModelsByGroup keys must be non-empty strings")
+    if raw != raw.strip():
+        raise ValueError(f"Camera group name {raw!r} must not have leading/trailing whitespace")
+    if not raw or raw in (".", "..") or ".." in raw or "/" in raw or "\\" in raw or "\x00" in raw:
+        raise ValueError(f"Invalid camera group name: {raw!r}")
+    return raw
+
+
 def validate_job_id(raw: str | None) -> str | None:
     if raw is None:
         return None
@@ -646,13 +672,77 @@ def validate_job_submission(
         raise ValueError(f"role='splat' is only supported for stage='refine', not stage={stage!r}")
 
     recon_raw = payload.get("reconstructionConfig") or {}
-    recon_cfg = {
+    if not isinstance(recon_raw, dict):
+        raise ValueError("reconstructionConfig must be an object")
+
+    raw_match_pairs = recon_raw.get("matchPairsPath")
+    match_pairs_path: str | None = None
+    if raw_match_pairs is not None:
+        if not isinstance(raw_match_pairs, str):
+            raise ValueError("reconstructionConfig.matchPairsPath must be a string")
+        match_pairs_path = validate_relative_path(raw_match_pairs)
+
+    raw_matcher = recon_raw.get("matcher")
+    if raw_matcher is None:
+        matcher = "pairs" if match_pairs_path is not None else "exhaustive"
+    else:
+        matcher = str(raw_matcher).strip().lower()
+        if matcher not in VALID_MATCHERS:
+            raise ValueError(
+                f"reconstructionConfig.matcher must be one of {sorted(VALID_MATCHERS)}, got {raw_matcher!r}"
+            )
+
+    if matcher == "pairs" and match_pairs_path is None:
+        raise ValueError("reconstructionConfig.matchPairsPath is required when matcher='pairs'")
+    if match_pairs_path is not None and matcher != "pairs":
+        raise ValueError(
+            f"reconstructionConfig.matchPairsPath requires matcher='pairs', got matcher={matcher!r}"
+        )
+    if stage == "reconstruct" and match_pairs_path is not None:
+        has_pairs_file = any(
+            f["role"] in ("reconstruction", "capture") and f["relativePath"] == match_pairs_path
+            for f in files
+        )
+        if not has_pairs_file:
+            raise ValueError(
+                f"reconstructionConfig.matchPairsPath {match_pairs_path!r} must match a declared file "
+                "with role 'reconstruction' or 'capture'"
+            )
+
+    recon_cfg: dict[str, Any] = {
         "solver": str(recon_raw.get("solver", "glomap")),
-        "matcher": str(recon_raw.get("matcher", "exhaustive")),
-        "cameraModel": str(recon_raw.get("cameraModel", "SIMPLE_RADIAL")),
+        "matcher": matcher,
+        "cameraModel": normalize_camera_model_name(
+            recon_raw.get("cameraModel", "SIMPLE_RADIAL"), "reconstructionConfig.cameraModel"
+        ),
         "singleCamera": bool(recon_raw.get("singleCamera", True)),
         "useGpu": bool(recon_raw.get("useGpu", True)),
     }
+
+    if "cameraGrouping" in recon_raw and recon_raw["cameraGrouping"] is not None:
+        grouping = str(recon_raw["cameraGrouping"]).strip().lower()
+        if grouping not in VALID_CAMERA_GROUPINGS:
+            raise ValueError(
+                f"reconstructionConfig.cameraGrouping must be one of {sorted(VALID_CAMERA_GROUPINGS)}, "
+                f"got {recon_raw['cameraGrouping']!r}"
+            )
+        recon_cfg["cameraGrouping"] = grouping
+
+    if "cameraModelsByGroup" in recon_raw and recon_raw["cameraModelsByGroup"] is not None:
+        raw_by_group = recon_raw["cameraModelsByGroup"]
+        if not isinstance(raw_by_group, dict):
+            raise ValueError(
+                "reconstructionConfig.cameraModelsByGroup must be an object mapping group -> cameraModel"
+            )
+        recon_cfg["cameraModelsByGroup"] = {
+            validate_camera_group_name(k): normalize_camera_model_name(
+                v, f"reconstructionConfig.cameraModelsByGroup[{str(k)!r}]"
+            )
+            for k, v in sorted(raw_by_group.items(), key=lambda kv: str(kv[0]))
+        }
+
+    if match_pairs_path is not None:
+        recon_cfg["matchPairsPath"] = match_pairs_path
 
     train_raw = payload.get("trainingConfig") or {}
     train_cfg = {

@@ -15,9 +15,16 @@ from typing import Any, Sequence
 
 from .colmap_utils import (
     camera_intrinsics as _camera_intrinsics,
+    compute_camera_group_stats,
     extract_features_compat,
+    extract_features_grouped,
+    image_group_name,
     is_pinhole_camera as _is_pinhole_camera,
+    list_capture_images,
     locate_sparse_model as _locate_sparse_model,
+    resolve_camera_models_by_group,
+    resolve_match_pairs_file,
+    run_custom_pairs_matching,
     run_two_stage_exhaustive_matching as _run_two_stage_exhaustive_matching,
     undistort_colmap_to_pinhole as _undistort_colmap_to_pinhole,
 )
@@ -366,12 +373,46 @@ class MockRunner(JobRunner):
 
     def _execute_reconstruct(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
         job_id = rec.job_id
-        solver = rec.submission["reconstructionConfig"].get("solver", "glomap")
+        recon_cfg = rec.submission["reconstructionConfig"]
+        solver = recon_cfg.get("solver", "glomap")
+        matcher = str(recon_cfg.get("matcher", "exhaustive")).lower()
         capture_files = [
             f for f in rec.submission["files"] if f["role"] == "capture"
         ]
+        image_names = [f["relativePath"] for f in capture_files]
         total_images = max(len(capture_files), 4)
         art_dir = self.store.artifacts_dir(job_id)
+
+        if matcher == "pairs":
+            _, pair_count = resolve_match_pairs_file(
+                rec.submission,
+                self.store.job_dir(job_id) / "inputs",
+                self.store.input_dir(job_id, "capture"),
+            )
+            self.store.append_event(
+                job_id,
+                {
+                    "kind": "log",
+                    "phase": "reconstructing",
+                    "subphase": "match:pairs",
+                    "detail": f"Validated custom match-pairs file ({pair_count} pairs)",
+                },
+            )
+
+        group_models, _ = resolve_camera_models_by_group(recon_cfg, image_names)
+        group_totals: dict[str, int] = {}
+        for rel_name in image_names:
+            grp = image_group_name(rel_name)
+            group_totals[grp] = group_totals.get(grp, 0) + 1
+        camera_groups = [
+            {
+                "group": grp,
+                "totalImages": group_totals[grp],
+                "registeredImages": group_totals[grp],
+                "cameraModel": group_models.get(grp, str(recon_cfg.get("cameraModel", "SIMPLE_RADIAL"))),
+            }
+            for grp in sorted(group_totals)
+        ]
 
         for block in range(1, 5):
             if cancel_ev.is_set():
@@ -397,6 +438,11 @@ class MockRunner(JobRunner):
                         "totalImages": total_images,
                         "sparsePointCount": block * 250,
                         "meanReprojectionError": 0.58,
+                        **(
+                            {"cameraGroups": camera_groups}
+                            if block == 4 and camera_groups
+                            else {}
+                        ),
                     },
                     "gpu": {
                         "providerName": "Mock GPU",
@@ -478,11 +524,13 @@ class MockRunner(JobRunner):
                 "artifact": bundle_art,
             },
         )
-        result = {
+        result: dict[str, Any] = {
             "status": "succeeded",
             "message": f"{solver.upper()} registered {total_images}/{total_images} images",
             "artifacts": [sparse_art, bundle_art],
         }
+        if camera_groups:
+            result["cameraGroups"] = camera_groups
         self.store.finish_job(
             job_id,
             "succeeded",
@@ -493,6 +541,20 @@ class MockRunner(JobRunner):
                 "phase": "completed",
                 "detail": result["message"],
                 "result": result,
+                **(
+                    {
+                        "reconstruction": {
+                            "solver": solver,
+                            "stageName": "completed",
+                            "registeredImages": total_images,
+                            "totalImages": total_images,
+                            "sparsePointCount": len(pts),
+                            "cameraGroups": camera_groups,
+                        }
+                    }
+                    if camera_groups
+                    else {}
+                ),
             },
         )
 
@@ -968,8 +1030,6 @@ class LocalCUDARunner(JobRunner):
         cfg = rec.submission["reconstructionConfig"]
         solver = str(cfg.get("solver", "glomap")).lower()
         matcher = str(cfg.get("matcher", "exhaustive")).lower()
-        camera_model = str(cfg.get("cameraModel", "SIMPLE_RADIAL"))
-        single_camera = bool(cfg.get("singleCamera", True))
 
         images_dir = self.store.input_dir(job_id, "capture")
         work_dir = self.store.job_dir(job_id) / "work"
@@ -979,9 +1039,8 @@ class LocalCUDARunner(JobRunner):
         sparse_root.mkdir(parents=True, exist_ok=True)
         art_dir = self.store.artifacts_dir(job_id)
 
-        total_images = len(
-            [p for p in images_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}]
-        )
+        image_names = list_capture_images(images_dir)
+        total_images = len(image_names)
         t0 = time.monotonic()
 
         self.store.append_event(
@@ -1006,16 +1065,24 @@ class LocalCUDARunner(JobRunner):
             self._emit_cancelled(job_id, "Cancelled before feature extraction")
             return
 
-        extract_features_compat(
+        group_models = extract_features_grouped(
             pycolmap,
             db_path,
             images_dir,
-            camera_mode=pycolmap.CameraMode.SINGLE if single_camera else pycolmap.CameraMode.AUTO,
-            camera_model=camera_model,
+            cfg,
+            image_names=image_names,
         )
         if cancel_ev.is_set():
             self._emit_cancelled(job_id, "Cancelled after feature extraction")
             return
+
+        match_detail = f"Running {matcher} feature matching"
+        pairs_path: Path | None = None
+        if matcher == "pairs":
+            pairs_path, pair_count = resolve_match_pairs_file(
+                rec.submission, self.store.job_dir(job_id) / "inputs", images_dir
+            )
+            match_detail = f"Running custom pairs matching ({pair_count} pairs)"
 
         self.store.append_event(
             job_id,
@@ -1023,7 +1090,7 @@ class LocalCUDARunner(JobRunner):
                 "kind": "progress",
                 "phase": "reconstructing",
                 "subphase": f"match:{matcher}",
-                "detail": f"Running {matcher} feature matching",
+                "detail": match_detail,
                 "current": 1,
                 "total": 3,
                 "reconstruction": {
@@ -1036,7 +1103,12 @@ class LocalCUDARunner(JobRunner):
             },
         )
 
-        if matcher == "sequential":
+        if matcher == "pairs":
+            assert pairs_path is not None
+            run_custom_pairs_matching(
+                pycolmap, db_path, pairs_path, use_gpu=bool(cfg.get("useGpu", True))
+            )
+        elif matcher == "sequential":
             pycolmap.match_sequential(str(db_path))
         else:
             _run_two_stage_exhaustive_matching(pycolmap, db_path, use_gpu=bool(cfg.get("useGpu", True)))
@@ -1117,18 +1189,54 @@ class LocalCUDARunner(JobRunner):
             {"kind": "artifact", "phase": "exporting", "artifact": bundle_art},
         )
 
+        camera_groups = compute_camera_group_stats(
+            best_rec, image_names, group_models=group_models
+        )
+        for grp_stat in camera_groups:
+            if grp_stat["totalImages"] > 0 and grp_stat["registeredImages"] == 0:
+                self.store.append_event(
+                    job_id,
+                    {
+                        "kind": "warning",
+                        "phase": "reconstructing",
+                        "subphase": "group_unregistered",
+                        "detail": (
+                            f"Camera group {grp_stat['group']!r} registered "
+                            f"0/{grp_stat['totalImages']} images"
+                        ),
+                    },
+                )
+
         elapsed = round(time.monotonic() - t0, 1)
         msg = (
             f"{solver.upper()} registered {best_rec.num_reg_images()}/{total_images} images "
             f"({best_rec.num_points3D()} points) in {elapsed}s"
         )
-        result = {"status": "succeeded", "message": msg, "artifacts": [sparse_art, bundle_art]}
+        result: dict[str, Any] = {
+            "status": "succeeded",
+            "message": msg,
+            "artifacts": [sparse_art, bundle_art],
+            "cameraGroups": camera_groups,
+        }
         self.store.finish_job(
             job_id,
             "succeeded",
             message=msg,
             result=result,
-            event_payload={"kind": "finished", "phase": "completed", "detail": msg, "result": result},
+            event_payload={
+                "kind": "finished",
+                "phase": "completed",
+                "detail": msg,
+                "result": result,
+                "reconstruction": {
+                    "solver": solver,
+                    "stageName": "completed",
+                    "registeredImages": int(best_rec.num_reg_images()),
+                    "totalImages": total_images,
+                    "sparsePointCount": int(best_rec.num_points3D()),
+                    "cameraGroups": camera_groups,
+                },
+            },
         )
 
     def _run_train(self, rec: JobRecord, cancel_ev: threading.Event) -> None:

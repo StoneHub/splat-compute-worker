@@ -695,7 +695,10 @@ class ColabBridgeRunner(JobRunner):
                         rec_after = self.store.get_job(job_id) if kind == "finished" else None
                         arts = list(rec_after.artifacts) if rec_after else []
                         msg = redact_secrets(str(ev.get("detail") or f"Colab job {final_state}"))
-                        res = {"status": final_state, "message": msg, "artifacts": arts}
+                        res: dict[str, Any] = {"status": final_state, "message": msg, "artifacts": arts}
+                        recon_meta = ev.get("reconstruction")
+                        if isinstance(recon_meta, dict) and isinstance(recon_meta.get("cameraGroups"), list):
+                            res["cameraGroups"] = recon_meta["cameraGroups"]
                         ev["detail"] = msg
                         ev["result"] = res
                         pending_terminal = (final_state, msg, res, ev)
