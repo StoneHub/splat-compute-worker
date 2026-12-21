@@ -902,3 +902,68 @@ def test_mock_runner_and_colab_bridge_multicam_parity(tmp_path: Path):
     cur = bridge_store.get_job("colab-mc-1")
     assert cur is not None and cur.state == "succeeded"
     assert cur.result is not None and cur.result["cameraGroups"] == expected
+
+
+def test_compute_camera_group_stats_supports_pybind11_non_dict_mappings():
+    """pycolmap.Reconstruction.images/cameras are pybind11 maps, not Python dict subclasses."""
+
+    class _PybindMap:
+        """Minimal mapping mirroring pycolmap MapImageIdToImage / MapCameraIdToCamera (not a dict, no .get())."""
+
+        def __init__(self, entries: dict[int, Any]):
+            self._entries = entries
+
+        def values(self):
+            return self._entries.values()
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._entries
+
+        def __getitem__(self, key: int) -> Any:
+            return self._entries[key]
+
+    class _Cam:
+        def __init__(self, model: str):
+            self.model = model
+
+    class _Img:
+        def __init__(self, name: str, camera_id: int, registered: bool):
+            self.name = name
+            self.camera_id = camera_id
+            self._registered = registered
+
+        def has_pose(self) -> bool:
+            return self._registered
+
+    model = types.SimpleNamespace(
+        cameras=_PybindMap(
+            {
+                1: _Cam("CameraModelId.SIMPLE_RADIAL"),
+                2: _Cam("CameraModelId.OPENCV"),
+                3: _Cam("CameraModelId.SIMPLE_RADIAL"),
+            }
+        ),
+        images=_PybindMap(
+            {
+                1: _Img("cam-01-wide/burst_0001_wide.jpg", 1, True),
+                2: _Img("cam-02-ultra/burst_0001_ultra.jpg", 2, True),
+                3: _Img("cam-03-tele/burst_0001_tele.jpg", 3, True),
+                4: _Img("cam-03-tele/burst_0002_tele.jpg", 3, False),
+            }
+        ),
+    )
+
+    stats = colmap_utils.compute_camera_group_stats(
+        model,
+        [
+            "cam-01-wide/burst_0001_wide.jpg",
+            "cam-02-ultra/burst_0001_ultra.jpg",
+            "cam-03-tele/burst_0001_tele.jpg",
+            "cam-03-tele/burst_0002_tele.jpg",
+        ],
+    )
+    assert stats == [
+        {"group": "cam-01-wide", "totalImages": 1, "registeredImages": 1, "cameraModel": "SIMPLE_RADIAL"},
+        {"group": "cam-02-ultra", "totalImages": 1, "registeredImages": 1, "cameraModel": "OPENCV"},
+        {"group": "cam-03-tele", "totalImages": 2, "registeredImages": 1, "cameraModel": "SIMPLE_RADIAL"},
+    ]
