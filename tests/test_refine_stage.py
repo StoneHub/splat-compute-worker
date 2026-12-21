@@ -1206,16 +1206,18 @@ def test_camera_id_sanitization_and_sequential_filenames(tmp_path: Path):
                 allowed_refine_models=("mock",),
             )
 
-    # Verify neither runners.py nor remote_payload.py ever interpolates camera id into render/enhanced file paths.
-    runners_src = (Path(__file__).resolve().parent.parent / "src/splat_compute_worker/runners.py").read_text(encoding="utf-8")
-    payload_src = (Path(__file__).resolve().parent.parent / "src/splat_compute_worker/remote_payload.py").read_text(encoding="utf-8")
-    for src in (runners_src, payload_src):
+    # Verify neither runners.py, remote_payload.py, nor shared cuda_refine.py interpolates camera id into render/enhanced file paths.
+    pkg_root = Path(__file__).resolve().parent.parent / "src/splat_compute_worker"
+    runners_src = (pkg_root / "runners.py").read_text(encoding="utf-8")
+    payload_src = (pkg_root / "remote_payload.py").read_text(encoding="utf-8")
+    cuda_refine_src = (pkg_root / "cuda_refine.py").read_text(encoding="utf-8")
+    for src in (runners_src, payload_src, cuda_refine_src):
         assert 'f"{cand[\'id\']}.png"' not in src
         assert 'f"{cand[\'id\']}_alpha.npy"' not in src
         assert 'f"{item[\'id\']}.png"' not in src
-        assert "render_{cand_idx:04d}.png" in src
-        assert "render_{cand_idx:04d}_alpha.npy" in src
-        assert "enhanced_{cand_idx:04d}.png" in src
+    assert "render_{cand_idx:04d}.png" in cuda_refine_src
+    assert "render_{cand_idx:04d}_alpha.npy" in cuda_refine_src
+    assert "enhanced_{cand_idx:04d}.png" in cuda_refine_src
 
 
 def test_store_rejects_role_root_and_part_symlinks(tmp_path: Path):
