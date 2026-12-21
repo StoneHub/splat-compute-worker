@@ -32,6 +32,7 @@ from .cuda_refine import (
     scaled_refine_dims as _scaled_refine_dims,
     select_active_region_indices as _select_active_region_indices,
 )
+from .cuda_train import run_gsplat_training
 from .preview import (
     export_compact_gsplat_preview_ply,
     write_sh0_preview_ply,
@@ -1131,14 +1132,6 @@ class LocalCUDARunner(JobRunner):
         )
 
     def _run_train(self, rec: JobRecord, cancel_ev: threading.Event) -> None:
-        import numpy as np
-        import pycolmap
-        import torch
-        import torch.nn.functional as F
-        from gsplat import MCMCStrategy, export_splats, rasterization
-        from PIL import Image
-        from pytorch_msssim import ssim
-
         job_id = rec.job_id
         cfg = rec.submission["trainingConfig"]
         iters = int(cfg.get("iterations", 10_000))
@@ -1146,213 +1139,107 @@ class LocalCUDARunner(JobRunner):
         preview_interval = max(100, int(cfg.get("previewIntervalSteps", 1000)))
         preview_max_splats = int(cfg.get("previewMaxSplats", 100_000))
         render_interval = max(100, int(cfg.get("previewRenderIntervalSteps", 500)))
+        max_res = int(cfg.get("maxResolution", 0) or 0)
 
         images_dir = self.store.input_dir(job_id, "capture")
         recon_dir = self.store.input_dir(job_id, "reconstruction")
+        undistort_dir = self.store.job_dir(job_id) / "work" / "undistorted"
         art_dir = self.store.artifacts_dir(job_id)
-
-        # Locate sparse model inside reconstruction inputs (either extracted or tarred).
         sparse_dir = _locate_sparse_model(recon_dir)
-        model = pycolmap.Reconstruction(str(sparse_dir))
-
-        frames = []
-        images_root = images_dir.resolve()
-        for img in sorted(model.images.values(), key=lambda x: x.name):
-            img_path = (images_root / img.name).resolve()
-            if img_path == images_root or images_root not in img_path.parents:
-                raise ValueError(f"COLMAP image path escapes capture root: {img.name!r}")
-            if not img_path.is_file():
-                continue
-            cam = model.cameras[img.camera_id]
-            pil = Image.open(img_path).convert("RGB")
-            w, h = pil.size
-            arr = torch.from_numpy(np.array(pil, dtype=np.uint8)).cuda()
-            fx, fy, cx, cy = _camera_intrinsics(cam, w, h)
-            K = torch.tensor([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=torch.float32, device="cuda")
-            pose = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
-            w2c = torch.eye(4, dtype=torch.float32, device="cuda")
-            w2c[:3, :3] = torch.from_numpy(pose.rotation.matrix()).float()
-            w2c[:3, 3] = torch.from_numpy(pose.translation).float()
-            frames.append({"name": img.name, "img": arr, "K": K, "w2c": w2c, "w": w, "h": h})
-
-        if not frames:
-            raise RuntimeError("No training images matched the reconstruction model")
-
-        # Normalize world coordinates so MCMC position noise is scale-invariant.
-        centers = torch.stack([-(f["w2c"][:3, :3].T @ f["w2c"][:3, 3]) for f in frames])
-        norm_scale = 1.0 / max(1e-4, float((centers - centers.mean(0)).norm(dim=1).median()))
-        for fr in frames:
-            fr["w2c"] = fr["w2c"].clone()
-            fr["w2c"][:3, 3] *= norm_scale
-        centers = centers * norm_scale
-        scene_scale = float((centers - centers.mean(0)).norm(dim=1).max()) * 1.1
-
-        pts_xyz = np.array([p.xyz for p in model.points3D.values()], dtype=np.float32) * norm_scale
-        pts_rgb = np.array([p.color for p in model.points3D.values()], dtype=np.float32) / 255.0
-        n_pts = pts_xyz.shape[0]
-
-        sh_c0 = 0.28209479177387814
-        means = torch.nn.Parameter(torch.from_numpy(pts_xyz).cuda())
-        scales = torch.nn.Parameter(torch.full((n_pts, 3), math.log(max(1e-3, scene_scale * 0.005)), device="cuda"))
-        quats = torch.nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]], device="cuda").repeat(n_pts, 1))
-        opacities = torch.nn.Parameter(torch.full((n_pts,), 0.0, device="cuda"))
-        sh0 = torch.nn.Parameter(torch.from_numpy((pts_rgb - 0.5) / sh_c0).unsqueeze(1).cuda())
-        shN = torch.nn.Parameter(torch.zeros((n_pts, 15, 3), device="cuda"))
-
-        params = torch.nn.ParameterDict(
-            {"means": means, "scales": scales, "quats": quats, "opacities": opacities, "sh0": sh0, "shN": shN}
-        )
-        optimizers = {
-            "means": torch.optim.Adam([params["means"]], lr=1.6e-4 * scene_scale),
-            "scales": torch.optim.Adam([params["scales"]], lr=5e-3),
-            "quats": torch.optim.Adam([params["quats"]], lr=1e-3),
-            "opacities": torch.optim.Adam([params["opacities"]], lr=5e-2),
-            "sh0": torch.optim.Adam([params["sh0"]], lr=2.5e-3),
-            "shN": torch.optim.Adam([params["shN"]], lr=2.5e-3 / 20.0),
-        }
-        strategy = MCMCStrategy(cap_max=cap, refine_start_iter=500, refine_stop_iter=min(25_000, iters))
-        state = strategy.initialize_state()
         exported: list[dict[str, Any]] = []
-        t0 = time.monotonic()
 
-        for step in range(iters):
-            if cancel_ev.is_set():
-                self._emit_cancelled(job_id, f"Training cancelled at step {step}")
-                return
-
-            fr = frames[step % len(frames)]
-            gt = fr["img"].float()[None] / 255.0
-            sh_deg = min(3, step // 1000)
-            colors = torch.cat([params["sh0"], params["shN"]], dim=1)
-            renders, _, info = rasterization(
-                means=params["means"],
-                quats=F.normalize(params["quats"], dim=-1),
-                scales=torch.exp(params["scales"]),
-                opacities=torch.sigmoid(params["opacities"]),
-                colors=colors,
-                viewmats=fr["w2c"][None],
-                Ks=fr["K"][None],
-                width=fr["w"],
-                height=fr["h"],
-                sh_degree=sh_deg,
-                packed=False,
+        def _on_progress(info: dict[str, Any]) -> None:
+            gpu_info = query_nvidia_gpu() or {}
+            gpu_info["providerName"] = self.provider_name
+            its = max(0.01, float(info["stepsPerSecond"]))
+            gpu_info["estimatedRemainingSeconds"] = round(
+                max(0.0, (info["totalSteps"] - info["currentStep"]) / its), 1
             )
-            strategy.step_pre_backward(params, optimizers, state, step, info)
-            l1 = F.l1_loss(renders, gt)
-            ssim_loss = 1.0 - ssim(renders.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), data_range=1.0)
-            loss = 0.8 * l1 + 0.2 * ssim_loss
-            loss.backward()
-            for opt in optimizers.values():
-                opt.step()
-                opt.zero_grad(set_to_none=True)
-            lr_means = optimizers["means"].param_groups[0]["lr"]
-            strategy.step_post_backward(params, optimizers, state, step, info, lr=lr_means)
-
-            if step % 250 == 0 or step == iters - 1:
-                elapsed = max(0.01, time.monotonic() - t0)
-                its = (step + 1) / elapsed
-                gpu_info = query_nvidia_gpu() or {}
-                gpu_info["providerName"] = self.provider_name
-                gpu_info["estimatedRemainingSeconds"] = round(max(0.0, (iters - step - 1) / max(0.01, its)), 1)
-                self.store.append_event(
-                    job_id,
-                    {
-                        "kind": "progress",
-                        "phase": "training",
-                        "subphase": "gsplat",
-                        "detail": f"Step {step + 1} / {iters} · loss {float(loss):.4f}",
-                        "current": step + 1,
-                        "total": iters,
-                        "training": {
-                            "backendName": "gsplat-cuda",
-                            "deviceName": gpu_info.get("deviceName"),
-                            "currentStep": step + 1,
-                            "totalSteps": iters,
-                            "activeSplatCount": int(params["means"].shape[0]),
-                            "maxSplatCount": cap,
-                            "stepsPerSecond": round(its, 2),
-                            "elapsedSeconds": round(elapsed, 1),
-                            "loss": round(float(loss), 4),
-                        },
-                        "gpu": gpu_info,
+            self.store.append_event(
+                job_id,
+                {
+                    "kind": "progress",
+                    "phase": "training",
+                    "subphase": "gsplat",
+                    "detail": (
+                        f"Step {info['currentStep']} / {info['totalSteps']} "
+                        f"· loss {info['loss']:.4f} · PSNR {info['psnr']} dB"
+                    ),
+                    "current": info["currentStep"],
+                    "total": info["totalSteps"],
+                    "training": {
+                        "backendName": "gsplat-cuda",
+                        "deviceName": gpu_info.get("deviceName"),
+                        "currentStep": info["currentStep"],
+                        "totalSteps": info["totalSteps"],
+                        "activeSplatCount": info["activeSplatCount"],
+                        "maxSplatCount": info["maxSplatCount"],
+                        "stepsPerSecond": info["stepsPerSecond"],
+                        "elapsedSeconds": info["elapsedSeconds"],
+                        "loss": info["loss"],
+                        "psnr": info["psnr"],
                     },
-                )
+                    "gpu": gpu_info,
+                },
+            )
 
-            if (step + 1) % render_interval == 0 and (step + 1) < iters:
-                with torch.no_grad():
-                    ref = frames[0]
-                    gt0 = ref["img"].float()[None] / 255.0
-                    img_out = renders[0].clamp(0, 1) if fr is ref else rasterization(
-                        means=params["means"],
-                        quats=F.normalize(params["quats"], dim=-1),
-                        scales=torch.exp(params["scales"]),
-                        opacities=torch.sigmoid(params["opacities"]),
-                        colors=torch.cat([params["sh0"], params["shN"]], dim=1),
-                        viewmats=ref["w2c"][None],
-                        Ks=ref["K"][None],
-                        width=ref["w"],
-                        height=ref["h"],
-                        sh_degree=sh_deg,
-                        packed=False,
-                    )[0][0].clamp(0, 1)
-                    psnr = float(-10.0 * torch.log10(((img_out[None] - gt0) ** 2).mean().clamp(min=1e-8)))
-                    render_path = art_dir / f"render_step_{step + 1:06d}.jpg"
-                    arr_u8 = (img_out * 255).byte().cpu().numpy()
-                    pil_out = Image.fromarray(arr_u8)
-                    pil_out.thumbnail((960, 960))
-                    pil_out.save(render_path, quality=85)
-                    r_art = self.store.register_artifact(
-                        job_id,
-                        kind="preview-render",
-                        label=render_path.name,
-                        file_path=render_path,
-                        content_type="image/jpeg",
-                        step=step + 1,
-                        camera_name=ref["name"],
-                        psnr=round(psnr, 2),
-                    )
-                    exported.append(r_art)
-                    self.store.append_event(
-                        job_id,
-                        {"kind": "artifact", "phase": "training", "artifact": r_art},
-                    )
+        def _on_preview_render(render_path: Path, step: int, camera_name: str, psnr: float) -> None:
+            r_art = self.store.register_artifact(
+                job_id,
+                kind="preview-render",
+                label=render_path.name,
+                file_path=render_path,
+                content_type="image/jpeg",
+                step=step,
+                camera_name=camera_name,
+                psnr=psnr,
+            )
+            exported.append(r_art)
+            self.store.append_event(
+                job_id,
+                {"kind": "artifact", "phase": "training", "artifact": r_art},
+            )
 
-            if (step + 1) % preview_interval == 0 and (step + 1) < iters:
-                preview_path = art_dir / f"preview_step_{step + 1:06d}.ply"
-                export_compact_gsplat_preview_ply(
-                    preview_path,
-                    means=params["means"] / norm_scale,
-                    scales=params["scales"] - math.log(norm_scale),
-                    quats=params["quats"],
-                    opacities=params["opacities"],
-                    sh0=params["sh0"],
-                    max_splats=preview_max_splats,
-                )
-                p_art = self.store.register_artifact(
-                    job_id,
-                    kind="preview-splat",
-                    label=preview_path.name,
-                    file_path=preview_path,
-                    step=step + 1,
-                )
-                exported.append(p_art)
-                self.store.append_event(
-                    job_id,
-                    {"kind": "artifact", "phase": "training", "artifact": p_art},
-                )
+        def _on_preview_splat(preview_path: Path, step: int) -> None:
+            p_art = self.store.register_artifact(
+                job_id,
+                kind="preview-splat",
+                label=preview_path.name,
+                file_path=preview_path,
+                step=step,
+            )
+            exported.append(p_art)
+            self.store.append_event(
+                job_id,
+                {"kind": "artifact", "phase": "training", "artifact": p_art},
+            )
 
-        # Un-normalize back to original COLMAP coordinates and export final PLY.
-        final_ply = art_dir / f"splat_gsplat_{iters}.ply"
-        export_splats(
-            params["means"].detach() / norm_scale,
-            params["scales"].detach() - math.log(norm_scale),
-            F.normalize(params["quats"].detach(), dim=-1),
-            params["opacities"].detach(),
-            params["sh0"].detach(),
-            params["shN"].detach(),
-            format="ply",
-            save_to=str(final_ply),
+        outcome = run_gsplat_training(
+            sparse_dir=sparse_dir,
+            images_dir=images_dir,
+            undistort_dir=undistort_dir,
+            output_dir=art_dir,
+            final_ply_name=f"splat_gsplat_{iters}.ply",
+            iterations=iters,
+            max_splats=cap,
+            preview_interval=preview_interval,
+            preview_max_splats=preview_max_splats,
+            render_interval=render_interval,
+            max_resolution=max_res,
+            cancel_ev=cancel_ev,
+            on_undistort_progress=lambda detail: self.store.append_event(
+                job_id,
+                {"kind": "progress", "phase": "training", "subphase": "undistort", "detail": detail},
+            ),
+            on_progress=_on_progress,
+            on_preview_render=_on_preview_render,
+            on_preview_splat=_on_preview_splat,
         )
+        if outcome["cancelled"]:
+            self._emit_cancelled(job_id, f"Training cancelled at step {outcome['step']}")
+            return
+
+        final_ply: Path = outcome["finalPly"]
         final_art = self.store.register_artifact(
             job_id,
             kind="splat-ply",
@@ -1365,7 +1252,7 @@ class LocalCUDARunner(JobRunner):
             job_id,
             {"kind": "artifact", "phase": "exporting", "artifact": final_art},
         )
-        msg = f"Trained {iters} steps ({int(params['means'].shape[0])} splats)"
+        msg = f"Trained {iters} steps ({outcome['splatCount']} splats)"
         result = {"status": "succeeded", "message": msg, "artifacts": exported}
         self.store.finish_job(
             job_id,

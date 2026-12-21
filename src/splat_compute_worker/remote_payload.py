@@ -44,6 +44,7 @@ from .cuda_refine import (
     cuda_phase_b_enhance,
     cuda_phase_c_distill,
 )
+from .cuda_train import run_gsplat_training
 from .preview import (
     export_compact_gsplat_preview_ply,
     write_sparse_points_as_splat_ply,
@@ -506,222 +507,111 @@ def run_reconstruct(submission: dict[str, Any]) -> None:
 
 def run_train(submission: dict[str, Any]) -> None:
     ensure_packages(["pycolmap", "gsplat", "pytorch-msssim", "pillow"])
-    import numpy as np
-    import pycolmap
-    import torch
-    import torch.nn.functional as F
-
     _ensure_cuda_arch_env()
-    from gsplat import MCMCStrategy, export_splats, rasterization
-    from PIL import Image
-    from pytorch_msssim import ssim
 
     cfg = submission["trainingConfig"]
     iters = int(cfg.get("iterations", 10_000))
     cap = int(cfg.get("maxSplats", 3_000_000))
-    preview_interval = max(250, int(cfg.get("previewIntervalSteps", 1000)))
+    preview_interval = max(100, int(cfg.get("previewIntervalSteps", 1000)))
     preview_max_splats = int(cfg.get("previewMaxSplats", 100_000))
     render_interval = max(100, int(cfg.get("previewRenderIntervalSteps", 500)))
     max_res = int(cfg.get("maxResolution", 0) or 0)
 
-    recon_dir = INPUT_DIR / "reconstruction"
-    sparse_dir = _locate_sparse_model(recon_dir)
-    model = pycolmap.Reconstruction(str(sparse_dir))
-    images_dir = INPUT_DIR / "capture"
-    for img in model.images.values():
-        _safe_image_path(images_dir, img.name)
+    sparse_dir = _locate_sparse_model(INPUT_DIR / "reconstruction")
 
-    if any(not _is_pinhole_camera(c) for c in model.cameras.values()) and hasattr(pycolmap, "undistort_images"):
-        und_dir = OUT_DIR / "undistorted"
-        try:
-            pycolmap.undistort_images(str(und_dir), str(sparse_dir), str(images_dir))
-            und_cam = next(und_dir.rglob("cameras.bin"), None) or next(und_dir.rglob("cameras.txt"), None)
-            und_model = pycolmap.Reconstruction(str(und_cam.parent)) if und_cam else None
-            und_images_dir = und_dir / "images"
-            if und_model is not None and und_model.num_reg_images() > 0 and und_images_dir.is_dir():
-                model = und_model
-                images_dir = und_images_dir
-                emit({"kind": "progress", "phase": "training", "subphase": "undistort", "detail": "Undistorted cameras to pinhole"})
-            else:
-                emit({"kind": "warning", "phase": "training", "detail": "Undistortion returned no images; training with original cameras"})
-        except Exception as exc:
-            emit({"kind": "warning", "phase": "training", "detail": redact_secrets(f"Undistortion failed ({exc}); training with original cameras")})
-
-    frames = []
-    for img in sorted(model.images.values(), key=lambda x: x.name):
-        p = _safe_image_path(images_dir, img.name)
-        if p is None:
-            continue
-        cam = model.cameras[img.camera_id]
-        pil = Image.open(p).convert("RGB")
-        w, h = pil.size
-        fx, fy, cx, cy = camera_intrinsics(cam, w, h, strict_pinhole=False)
-        if max_res > 0 and max(w, h) > max_res:
-            scale = max_res / max(w, h)
-            w, h = max(1, round(w * scale)), max(1, round(h * scale))
-            pil = pil.resize((w, h), Image.BILINEAR)
-            fx, fy, cx, cy = fx * scale, fy * scale, cx * scale, cy * scale
-        arr = torch.from_numpy(np.array(pil, dtype=np.uint8)).cuda()
-        K = torch.tensor([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=torch.float32, device="cuda")
-        pose = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
-        w2c = torch.eye(4, dtype=torch.float32, device="cuda")
-        w2c[:3, :3] = torch.from_numpy(pose.rotation.matrix()).float()
-        w2c[:3, 3] = torch.from_numpy(pose.translation).float()
-        frames.append({"name": img.name, "img": arr, "K": K, "w2c": w2c, "w": w, "h": h})
-
-    if not frames:
-        raise RuntimeError("No training images matched the reconstruction model")
-    if model.num_points3D() == 0:
-        raise RuntimeError("Reconstruction model contains zero 3D sparse points")
-
-    centers = torch.stack([-(f["w2c"][:3, :3].T @ f["w2c"][:3, 3]) for f in frames])
-    norm_scale = 1.0 / max(1e-4, float((centers - centers.mean(0)).norm(dim=1).median()))
-    for fr in frames:
-        fr["w2c"] = fr["w2c"].clone()
-        fr["w2c"][:3, 3] *= norm_scale
-    scene_scale = float(((centers * norm_scale) - (centers * norm_scale).mean(0)).norm(dim=1).max()) * 1.1
-
-    pts_xyz = np.array([p.xyz for p in model.points3D.values()], dtype=np.float32) * norm_scale
-    pts_rgb = np.array([p.color for p in model.points3D.values()], dtype=np.float32) / 255.0
-    n_pts = pts_xyz.shape[0]
-    params = torch.nn.ParameterDict({
-        "means": torch.nn.Parameter(torch.from_numpy(pts_xyz).cuda()),
-        "scales": torch.nn.Parameter(torch.full((n_pts, 3), math.log(max(1e-3, scene_scale * 0.005)), device="cuda")),
-        "quats": torch.nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]], device="cuda").repeat(n_pts, 1)),
-        "opacities": torch.nn.Parameter(torch.zeros((n_pts,), device="cuda")),
-        "sh0": torch.nn.Parameter(torch.from_numpy((pts_rgb - 0.5) / SH_C0).unsqueeze(1).cuda()),
-        "shN": torch.nn.Parameter(torch.zeros((n_pts, 15, 3), device="cuda")),
-    })
-    optimizers = {
-        "means": torch.optim.Adam([params["means"]], lr=1.6e-4 * scene_scale),
-        "scales": torch.optim.Adam([params["scales"]], lr=5e-3),
-        "quats": torch.optim.Adam([params["quats"]], lr=1e-3),
-        "opacities": torch.optim.Adam([params["opacities"]], lr=5e-2),
-        "sh0": torch.optim.Adam([params["sh0"]], lr=2.5e-3),
-        "shN": torch.optim.Adam([params["shN"]], lr=2.5e-3 / 20.0),
-    }
-    strategy = MCMCStrategy(cap_max=cap, refine_start_iter=500, refine_stop_iter=min(25_000, iters))
-    state = strategy.initialize_state()
-    t0 = time.monotonic()
-
-    for step in range(iters):
-        fr = frames[step % len(frames)]
-        gt = fr["img"].float()[None] / 255.0
-        sh_deg = min(3, step // 1000)
-        renders, _, info = rasterization(
-            means=params["means"],
-            quats=F.normalize(params["quats"], dim=-1),
-            scales=torch.exp(params["scales"]),
-            opacities=torch.sigmoid(params["opacities"]),
-            colors=torch.cat([params["sh0"], params["shN"]], dim=1),
-            viewmats=fr["w2c"][None],
-            Ks=fr["K"][None],
-            width=fr["w"],
-            height=fr["h"],
-            sh_degree=sh_deg,
-            packed=False,
-        )
-        strategy.step_pre_backward(params, optimizers, state, step, info)
-        loss = 0.8 * F.l1_loss(renders, gt) + 0.2 * (1.0 - ssim(renders.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), data_range=1.0))
-        loss.backward()
-        for opt in optimizers.values():
-            opt.step()
-            opt.zero_grad(set_to_none=True)
-        strategy.step_post_backward(params, optimizers, state, step, info, lr=optimizers["means"].param_groups[0]["lr"])
-
-        if step % 250 == 0 or step == iters - 1:
-            elapsed = max(0.01, time.monotonic() - t0)
-            mse = float(((renders[0].clamp(0, 1) - gt[0]) ** 2).mean())
-            psnr = round(-10.0 * math.log10(max(mse, 1e-8)), 2)
-            emit({
+    def _on_progress(info: dict[str, Any]) -> None:
+        emit(
+            {
                 "kind": "progress",
                 "phase": "training",
                 "subphase": "gsplat",
-                "detail": f"Step {step + 1} / {iters} · loss {float(loss):.4f} · PSNR {psnr} dB",
-                "current": step + 1,
-                "total": iters,
+                "detail": (
+                    f"Step {info['currentStep']} / {info['totalSteps']} "
+                    f"· loss {info['loss']:.4f} · PSNR {info['psnr']} dB"
+                ),
+                "current": info["currentStep"],
+                "total": info["totalSteps"],
                 "training": {
                     "backendName": "gsplat-cuda",
-                    "currentStep": step + 1,
-                    "totalSteps": iters,
-                    "activeSplatCount": int(params["means"].shape[0]),
-                    "maxSplatCount": cap,
-                    "stepsPerSecond": round((step + 1) / elapsed, 2),
-                    "elapsedSeconds": round(elapsed, 1),
-                    "loss": round(float(loss), 4),
-                    "psnr": psnr,
+                    "currentStep": info["currentStep"],
+                    "totalSteps": info["totalSteps"],
+                    "activeSplatCount": info["activeSplatCount"],
+                    "maxSplatCount": info["maxSplatCount"],
+                    "stepsPerSecond": info["stepsPerSecond"],
+                    "elapsedSeconds": info["elapsedSeconds"],
+                    "loss": info["loss"],
+                    "psnr": info["psnr"],
                 },
                 "gpu": query_gpu(),
-            })
+            }
+        )
 
-        if ((step + 1) % render_interval == 0 and (step + 1) < iters) or step == iters - 1:
-            img_out = renders[0].clamp(0, 1)
-            mse_r = float(((img_out - gt[0]) ** 2).mean())
-            psnr_r = round(-10.0 * math.log10(max(mse_r, 1e-8)), 2)
-            render_path = OUT_DIR / f"render_step_{step + 1:06d}.jpg"
-            pil_out = Image.fromarray((img_out * 255.0).to(torch.uint8).cpu().numpy())
-            pil_out.thumbnail((960, 960))
-            pil_out.save(render_path, quality=85)
-            emit({
+    def _on_preview_render(render_path: Path, step: int, camera_name: str, psnr_r: float) -> None:
+        emit(
+            {
                 "kind": "artifact",
                 "phase": "training",
-                "detail": f"Preview render at step {step + 1} (PSNR {psnr_r} dB)",
+                "detail": f"Preview render at step {step} (PSNR {psnr_r} dB)",
                 "remoteArtifact": {
                     "kind": "preview-render",
                     "label": render_path.name,
                     "remotePath": str(render_path),
                     "contentType": "image/jpeg",
-                    "step": step + 1,
-                    "cameraName": fr["name"],
+                    "step": step,
+                    "cameraName": camera_name,
                     "psnr": psnr_r,
                 },
-            })
+            }
+        )
 
-        if (step + 1) % preview_interval == 0 and (step + 1) < iters:
-            prev_path = OUT_DIR / f"preview_step_{step + 1:06d}.ply"
-            write_sh0_ply(
-                prev_path,
-                params["means"] / norm_scale,
-                params["scales"] - math.log(norm_scale),
-                params["quats"],
-                params["opacities"],
-                params["sh0"],
-                max_splats=preview_max_splats,
-            )
-            emit({
+    def _on_preview_splat(prev_path: Path, step: int) -> None:
+        emit(
+            {
                 "kind": "artifact",
                 "phase": "training",
-                "detail": f"Preview splat ready at step {step + 1}",
+                "detail": f"Preview splat ready at step {step}",
                 "remoteArtifact": {
                     "kind": "preview-splat",
                     "label": prev_path.name,
                     "remotePath": str(prev_path),
-                    "step": step + 1,
+                    "step": step,
                 },
-            })
+            }
+        )
 
-    final_ply = OUT_DIR / f"colab_gsplat_{iters}.ply"
-    export_splats(
-        params["means"].detach() / norm_scale,
-        params["scales"].detach() - math.log(norm_scale),
-        F.normalize(params["quats"].detach(), dim=-1),
-        params["opacities"].detach(),
-        params["sh0"].detach(),
-        params["shN"].detach(),
-        format="ply",
-        save_to=str(final_ply),
+    outcome = run_gsplat_training(
+        sparse_dir=sparse_dir,
+        images_dir=INPUT_DIR / "capture",
+        undistort_dir=OUT_DIR / "undistorted",
+        output_dir=OUT_DIR,
+        final_ply_name=f"colab_gsplat_{iters}.ply",
+        iterations=iters,
+        max_splats=cap,
+        preview_interval=preview_interval,
+        preview_max_splats=preview_max_splats,
+        render_interval=render_interval,
+        max_resolution=max_res,
+        on_undistort_progress=lambda detail: emit(
+            {"kind": "progress", "phase": "training", "subphase": "undistort", "detail": detail}
+        ),
+        on_progress=_on_progress,
+        on_preview_render=_on_preview_render,
+        on_preview_splat=_on_preview_splat,
     )
-    emit({
-        "kind": "artifact",
-        "phase": "exporting",
-        "detail": "Final trained PLY ready",
-        "remoteArtifact": {
-            "kind": "splat-ply",
-            "label": final_ply.name,
-            "remotePath": str(final_ply),
-            "step": iters,
-        },
-    })
+    final_ply: Path = outcome["finalPly"]
+    emit(
+        {
+            "kind": "artifact",
+            "phase": "exporting",
+            "detail": "Final trained PLY ready",
+            "remoteArtifact": {
+                "kind": "splat-ply",
+                "label": final_ply.name,
+                "remotePath": str(final_ply),
+                "step": iters,
+            },
+        }
+    )
     emit({"kind": "finished", "phase": "completed", "detail": f"Trained {iters} steps on Colab GPU"})
 
 
