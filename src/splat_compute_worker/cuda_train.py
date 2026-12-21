@@ -40,6 +40,7 @@ def prepare_training_frames(
         sparse_dir,
         images_dir,
         undistort_dir,
+        max_image_size=max_res,
         on_progress=on_undistort_progress,
     )
 

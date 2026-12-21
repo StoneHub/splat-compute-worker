@@ -30,9 +30,14 @@ from typing import Any, Sequence
 
 from .colmap_utils import (
     camera_intrinsics,
+    compute_camera_group_stats,
     extract_features_compat,
+    extract_features_grouped,
     is_pinhole_camera as _is_pinhole_camera,
+    list_capture_images,
     locate_sparse_model as _locate_sparse_model,
+    resolve_match_pairs_file,
+    run_custom_pairs_matching,
     run_two_stage_exhaustive_matching,
     safe_extract_tar as _safe_extract_tar,
     safe_image_path as _safe_image_path,
@@ -431,6 +436,8 @@ def run_reconstruct(submission: dict[str, Any]) -> None:
     db_path = OUT_DIR / "database.db"
     sparse_root = OUT_DIR / "sparse"
     sparse_root.mkdir(parents=True, exist_ok=True)
+    image_names = list_capture_images(images_dir)
+    total_images = len(image_names)
     t0 = time.monotonic()
 
     device = (
@@ -438,20 +445,36 @@ def run_reconstruct(submission: dict[str, Any]) -> None:
         if getattr(pycolmap, "has_cuda", False) and hasattr(pycolmap, "Device")
         else pycolmap.Device.auto
     )
-    emit({"kind": "progress", "phase": "reconstructing", "subphase": "extract", "detail": "Extracting SIFT features on GPU", "current": 0, "total": 3, "gpu": query_gpu()})
-    extract_features_compat(
+    emit({"kind": "progress", "phase": "reconstructing", "subphase": "extract", "detail": f"Extracting SIFT features for {total_images} images on GPU", "current": 0, "total": 3, "reconstruction": {"solver": solver, "stageName": "feature_extraction", "registeredImages": 0, "totalImages": total_images}, "gpu": query_gpu()})
+    group_models = extract_features_grouped(
         pycolmap,
         db_path,
         images_dir,
-        camera_mode=pycolmap.CameraMode.SINGLE if cfg.get("singleCamera", True) else pycolmap.CameraMode.AUTO,
-        camera_model=str(cfg.get("cameraModel", "SIMPLE_RADIAL")),
+        cfg,
+        image_names=image_names,
         device=device,
     )
-    emit({"kind": "progress", "phase": "reconstructing", "subphase": f"match:{matcher}", "detail": f"Running {matcher} GPU matching", "current": 1, "total": 3, "gpu": query_gpu()})
-    if matcher == "sequential":
+    pairs_path: Path | None = None
+    match_detail = f"Running {matcher} GPU matching"
+    if matcher == "pairs":
+        pairs_path, pair_count = resolve_match_pairs_file(submission, INPUT_DIR, images_dir)
+        match_detail = f"Running custom pairs matching ({pair_count} pairs)"
+    emit({"kind": "progress", "phase": "reconstructing", "subphase": f"match:{matcher}", "detail": match_detail, "current": 1, "total": 3, "reconstruction": {"solver": solver, "stageName": "matching", "registeredImages": 0, "totalImages": total_images}, "gpu": query_gpu()})
+    if matcher == "pairs":
+        assert pairs_path is not None
+        run_custom_pairs_matching(
+            pycolmap,
+            db_path,
+            pairs_path,
+            use_gpu=bool(cfg.get("useGpu", True)),
+            device=device,
+        )
+    elif matcher == "sequential":
         pycolmap.match_sequential(str(db_path), device=device)
     else:
-        run_two_stage_exhaustive_matching(pycolmap, db_path, use_gpu=True, device=device)
+        run_two_stage_exhaustive_matching(
+            pycolmap, db_path, use_gpu=bool(cfg.get("useGpu", True)), device=device
+        )
 
     emit({"kind": "progress", "phase": "reconstructing", "subphase": f"map:{solver}", "detail": f"Running {solver.upper()} mapper", "current": 2, "total": 3, "gpu": query_gpu()})
     if solver == "glomap" and hasattr(pycolmap, "global_mapping"):
@@ -498,10 +521,33 @@ def run_reconstruct(submission: dict[str, Any]) -> None:
             "contentType": "application/x-tar",
         },
     })
+    camera_groups = compute_camera_group_stats(best, image_names, group_models=group_models)
+    for grp_stat in camera_groups:
+        if grp_stat["totalImages"] > 0 and grp_stat["registeredImages"] == 0:
+            emit(
+                {
+                    "kind": "warning",
+                    "phase": "reconstructing",
+                    "subphase": "group_unregistered",
+                    "detail": (
+                        f"Camera group {grp_stat['group']!r} registered "
+                        f"0/{grp_stat['totalImages']} images"
+                    ),
+                }
+            )
+
     emit({
         "kind": "finished",
         "phase": "completed",
         "detail": f"{solver.upper()} registered {best.num_reg_images()} images ({best.num_points3D()} pts) in {round(time.monotonic() - t0, 1)}s",
+        "reconstruction": {
+            "solver": solver,
+            "stageName": "completed",
+            "registeredImages": int(best.num_reg_images()),
+            "totalImages": total_images,
+            "sparsePointCount": int(best.num_points3D()),
+            "cameraGroups": camera_groups,
+        },
     })
 
 

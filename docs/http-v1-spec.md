@@ -144,6 +144,12 @@ Response (`201 Created` or `200 OK`):
 }
 ```
 
+Optional additive `reconstructionConfig` fields under `protocolVersion: 1` (omitted from normalized legacy jobs so idempotency hashes stay identical):
+- `cameraGrouping`: `"single"` | `"auto"` | `"per_folder"` (defaults from legacy `singleCamera`: `true` → `"single"`, `false` → `"auto"`).
+- `cameraModelsByGroup`: object mapping top-level capture folder prefix (single path segment, e.g. `"cam-01-wide"`) to COLMAP camera model name (normalized uppercase with underscores, e.g. `"simple-radial"` → `"SIMPLE_RADIAL"`). When groups have heterogeneous models, feature extraction runs per group with `CameraMode.SINGLE` + `image_names` against the same database and verifies each image's camera ID and model. When homogeneous with `cameraGrouping: "per_folder"`, `CameraMode.PER_FOLDER` is used.
+- `matcher`: `"exhaustive"` | `"sequential"` | `"pairs"`.
+- `matchPairsPath`: relative POSIX path to a custom `colmap-match-pairs.txt` declared in `files` under `role: "reconstruction"` (preferred) or `role: "capture"`. Required when `matcher == "pairs"`; if supplied without `matcher`, `matcher` defaults to `"pairs"`. Contradictory `matcher != "pairs"` with `matchPairsPath` is rejected.
+
 #### `stage: "refine"` Submission (`refineConfig`)
 
 When `"stage": "refine"`, `files` MUST declare exactly 1 `.ply` entry with `"role": "splat"` (default max `4 GiB` per file), canonical unique `(role, relativePath)` keys, plus any `capture` and `reconstruction` inputs required by the selected model descriptor. `refineConfig` is required and strictly validated:
@@ -242,7 +248,8 @@ Event payload fields:
 - `phase`: `queued` | `uploading` | `reconstructing` | `training` | `refining` | `exporting` | `completed` | `failed` | `cancelled`
 - `subphase`, `detail`, `current`, `total`
 - `training`: optional `{ backendName, deviceName, currentStep, totalSteps, activeSplatCount, maxSplatCount, stepsPerSecond, elapsedSeconds, loss, psnr }`
-- `reconstruction`: optional `{ solver, stageName, currentBlock, totalBlocks, secondsPerBlock, registeredImages, totalImages, sparsePointCount, meanReprojectionError }`
+- `reconstruction`: optional `{ solver, stageName, currentBlock, totalBlocks, secondsPerBlock, registeredImages, totalImages, sparsePointCount, meanReprojectionError, cameraGroups }`
+  - `cameraGroups`: optional list of `{ group, totalImages, registeredImages, cameraModel }` breakdown per top-level folder prefix. Emitted on completion (and copied to `result.cameraGroups`) so selecting the largest sparse component never silently hides an unregistered lens; any group with `totalImages > 0` and `registeredImages == 0` also emits a `warning` event.
 - `eval`: optional `{ mode, model, baselineHoldoutPsnr, refinedHoldoutPsnr, psnrDeltaDb, meanVoidFraction }`
 - `gpu`: optional `{ providerName, deviceName, utilizationPercent, vramUsedBytes, vramTotalBytes, computeUnitsUsed, computeUnitRatePerHour, estimatedRemainingSeconds }`
 - `artifact`: optional `{ id, kind, label, relativePath, byteCount, sha256, contentType, step, cameraName, psnr }`
