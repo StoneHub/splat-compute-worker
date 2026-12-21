@@ -925,3 +925,50 @@ def test_colab_mkdir_exec_retries_cold_kernel_timeout(tmp_path: Path):
     assert rec is not None and rec.state == "succeeded"
     assert mkdir_calls["n"] == 2
 
+
+def test_colab_remote_launcher_bundles_shared_modules_self_contained(tmp_path: Path):
+    """Generated remote_worker_payload.py must extract all shared modules and run standalone."""
+    import sys
+
+    store = JobStore(tmp_path / "bundle-store")
+    rec, _ = store.create_or_get_job(
+        {
+            "jobId": "bundle-job-1",
+            "stage": "train",
+            "attemptId": "b1",
+            "sourceCaptureId": "c1",
+            "trainingConfig": {"iterations": 100},
+            "files": [],
+        }
+    )
+    runner = ColabBridgeRunner(
+        store,
+        config=ColabBridgeConfig(gpu="L4", poll_interval_seconds=0.01),
+        command_runner=lambda cmd, timeout: subprocess.CompletedProcess(cmd, 0, stdout="OK", stderr=""),
+    )
+    launcher = runner._write_remote_launcher(rec)
+    assert launcher.is_file()
+
+    target_root = tmp_path / "isolated_colab_root"
+    check_code = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('test_colab_launcher', {str(launcher)!r}); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        f"target = __import__('pathlib').Path({str(target_root)!r}); "
+        "pkg_dir = mod._extract_bundle(target); "
+        "expected = ('__init__.py', 'preview.py', 'protocol.py', 'refine.py', 'colmap_utils.py', 'cuda_refine.py', 'remote_payload.py'); "
+        "missing = [n for n in expected if not (pkg_dir / n).is_file()]; "
+        "assert not missing, f'missing: {missing}'; "
+        "sys.path[:] = [str(target)] + [p for p in sys.path if 'splat-compute-worker' not in p]; "
+        "from splat_compute_worker import remote_payload; "
+        "assert remote_payload.__file__.startswith(str(target)); "
+        "assert len(remote_payload.PREBUILT_GSPLAT_WHEELS) >= 1; "
+        "assert callable(remote_payload.main); "
+        "assert callable(remote_payload._undistort_colmap_to_pinhole); "
+        "print('BUNDLE_IMPORT_OK')"
+    )
+    proc = subprocess.run([sys.executable, "-c", check_code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"standalone import failed: {proc.stderr}"
+    assert "BUNDLE_IMPORT_OK" in proc.stdout
+
