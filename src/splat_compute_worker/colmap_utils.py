@@ -486,8 +486,9 @@ def compute_camera_group_stats(
         totals[group] = totals.get(group, 0) + 1
         registered.setdefault(group, 0)
 
-    images_iter = model.images.values() if isinstance(getattr(model, "images", None), dict) else []
-    cameras = getattr(model, "cameras", {}) or {}
+    images_map = getattr(model, "images", None)
+    images_iter = images_map.values() if images_map is not None and hasattr(images_map, "values") else []
+    cameras = getattr(model, "cameras", None)
     for img in images_iter:
         has_pose_attr = getattr(img, "has_pose", True)
         is_reg = bool(has_pose_attr()) if callable(has_pose_attr) else bool(has_pose_attr)
@@ -496,7 +497,17 @@ def compute_camera_group_stats(
         group = image_group_name(str(img.name))
         totals.setdefault(group, 0)
         registered[group] = registered.get(group, 0) + 1
-        cam = cameras.get(getattr(img, "camera_id", None))
+        cam_id = getattr(img, "camera_id", None)
+        cam = None
+        if cameras is not None and cam_id is not None:
+            if hasattr(cameras, "get"):
+                cam = cameras.get(cam_id)
+            else:
+                try:
+                    if cam_id in cameras:
+                        cam = cameras[cam_id]
+                except Exception:
+                    cam = None
         if cam is not None and group not in observed_models:
             observed_models[group] = str(cam.model).split(".")[-1].upper()
 
