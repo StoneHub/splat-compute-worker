@@ -592,7 +592,7 @@ def test_prebuilt_gsplat_wheel_resolution_and_sha_verified_fallback(tmp_path: Pa
     )
     assert spec is not None
     assert spec["filename"] == "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl"
-    assert spec["url"].startswith("https://github.com/StoneHub/splat-compute-worker/releases/download/")
+    assert spec["url"].startswith("https://github.com/SplatsFactory/splat-compute-worker/releases/download/")
     assert len(spec["sha256"]) == 64
 
     # 2. Mismatched PyTorch/Python/OS or explicit opt-out returns None (safe JIT fallback).

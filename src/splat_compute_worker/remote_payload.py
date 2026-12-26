@@ -97,7 +97,7 @@ PREBUILT_GSPLAT_WHEELS: tuple[dict[str, str], ...] = (
         "machine": "x86_64",
         "filename": "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl",
         "url": (
-            "https://github.com/StoneHub/splat-compute-worker/releases/download/"
+            "https://github.com/SplatsFactory/splat-compute-worker/releases/download/"
             "wheels-gsplat-1.5.3-cu130-torch2.14-cp313/"
             "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl"
         ),
