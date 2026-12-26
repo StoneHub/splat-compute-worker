@@ -198,7 +198,7 @@ def run_doctor(
     py_detail = f"Python {py_ver}" if sys.version_info >= (3, 12) else f"Python {py_ver} (Python 3.12+ recommended for google-colab-cli)"
     install_cmd = (
         "uv tool install --python 3.13 --with-executables-from google-colab-cli "
-        "'splat-compute-worker[colab] @ git+https://github.com/StoneHub/splat-compute-worker.git'"
+        "'splat-compute-worker[colab] @ git+https://github.com/SplatsFactory/splat-compute-worker.git'"
     )
     if not py_ok:
         next_steps.append(f"Install Python 3.12 or 3.13 (e.g. `{install_cmd}`).")

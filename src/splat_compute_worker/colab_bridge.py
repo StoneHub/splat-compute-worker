@@ -389,7 +389,7 @@ class ColabBridgeRunner(JobRunner):
             meta["reason"] = (
                 f"Colab CLI binary '{self.config.colab_binary}' not found. "
                 "Install with: uv tool install --python 3.13 --with-executables-from google-colab-cli "
-                "'splat-compute-worker[colab] @ git+https://github.com/StoneHub/splat-compute-worker.git'"
+                "'splat-compute-worker[colab] @ git+https://github.com/SplatsFactory/splat-compute-worker.git'"
             )
         return meta
 

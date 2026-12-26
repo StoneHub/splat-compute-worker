@@ -3,7 +3,7 @@
 
 Run this on a Colab runtime (e.g. via `colab exec -s <sess> -f scripts/build_colab_gsplat_wheel.py`)
 whenever Colab bumps its Python, PyTorch, or CUDA version, then upload the produced `.whl` and
-`wheel_manifest.json` to a GitHub Release on `StoneHub/splat-compute-worker` and add the entry to
+`wheel_manifest.json` to a GitHub Release on `SplatsFactory/splat-compute-worker` and add the entry to
 `PREBUILT_GSPLAT_WHEELS` in `src/splat_compute_worker/remote_payload.py`.
 """
 
